@@ -5,6 +5,7 @@ import posixpath
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -393,6 +394,167 @@ def parse_okf_version(value: Any) -> tuple[int, int] | None:
 def allows_root_fallback(version: tuple[int, int] | None) -> bool:
     """Whether the §12.1 root fallback applies to a declared version."""
     return version is None or version <= (0, 2)
+
+
+# ---------------------------------------------------------------------------
+# Provenance, trust, freshness, and lifecycle (§5)
+# ---------------------------------------------------------------------------
+
+# RFC 3339 profile: ``full-date`` or ``date-time`` with a mandatory offset.
+_DATE_ONLY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_DATE_TIME_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})"
+)
+_HUMAN_ACTOR = "human:"
+
+
+def _as_utc(now: datetime | None) -> datetime:
+    """``now`` as an aware UTC datetime; the current instant when omitted."""
+    if now is None:
+        return datetime.now(UTC)
+    if now.tzinfo is None or now.utcoffset() is None:
+        return now.replace(tzinfo=UTC)
+    return now.astimezone(UTC)
+
+
+def parse_timestamp(value: Any) -> datetime | None:
+    """Parse one §5 timestamp as an aware UTC datetime.
+
+    Accepts an RFC 3339 ``date-time`` with an offset (quoted string or
+    YAML-native ``datetime``), and a ``full-date`` (quoted string or
+    YAML-native ``date``), which means the start of that day in UTC. A
+    date-time without an offset, or any other value, is invalid and returns
+    ``None``.
+    """
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            return None
+        return value.astimezone(UTC)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=UTC)
+    if not isinstance(value, str):
+        return None
+
+    text = value.strip()
+    if _DATE_ONLY_RE.fullmatch(text):
+        try:
+            day = date.fromisoformat(text)
+        except ValueError:
+            return None
+        return datetime(day.year, day.month, day.day, tzinfo=UTC)
+    if not _DATE_TIME_RE.fullmatch(text):
+        return None
+
+    normalized = f"{text[:10]}T{text[11:]}"
+    if normalized[-1] in "Zz":
+        normalized = f"{normalized[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _is_human_actor(actor: str) -> bool:
+    """Whether an actor (§7) is ``human:<id>`` with a non-empty id."""
+    if not actor.startswith(_HUMAN_ACTOR):
+        return False
+    return bool(actor[len(_HUMAN_ACTOR) :].strip())
+
+
+def trust_tier(fm: dict[str, Any], now: datetime | None = None) -> str:
+    """The §5.3 trust tier of one concept's frontmatter.
+
+    Returns ``"unverified"``, ``"machine-confirmed"``, or
+    ``"human-reviewed"``. Only *current* verification events count: an
+    event at or after ``generated.at``, or any event when ``generated`` is
+    absent. Events without both ``by`` and ``at`` are ignored. A bare
+    ``verified`` mapping is one event (§5.2).
+
+    ``now`` is accepted for a uniform call surface with ``freshness``; the
+    tier itself depends only on ``generated.at`` and the events.
+    """
+    events = fm.get("verified")
+    if events is None or events == "" or events == []:
+        return "unverified"
+    if isinstance(events, dict):
+        events = [events]
+    elif not isinstance(events, list):
+        return "unverified"
+
+    generated = fm.get("generated")
+    generated_at: datetime | None = None
+    if isinstance(generated, dict):
+        raw = generated.get("at")
+        if raw is not None and raw != "":
+            generated_at = parse_timestamp(raw)
+            if generated_at is None:
+                # A generated timestamp we cannot read leaves no event that
+                # can be proven current; stay at the safe, lower tier.
+                return "unverified"
+
+    current: list[str] = []
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        actor = event.get("by")
+        at = parse_timestamp(event.get("at"))
+        if not isinstance(actor, str) or not actor.strip() or at is None:
+            continue
+        if generated_at is not None and at < generated_at:
+            continue
+        current.append(actor.strip())
+
+    if not current:
+        return "unverified"
+    if any(_is_human_actor(actor) for actor in current):
+        return "human-reviewed"
+    return "machine-confirmed"
+
+
+def freshness(fm: dict[str, Any], now: datetime | None = None) -> str | None:
+    """The §5.5 freshness of one concept: ``fresh``, ``stale``, or ``malformed``.
+
+    A missing, null, or empty ``stale_after`` means no opinion and returns
+    ``None``. A value that does not parse as a §5 timestamp returns
+    ``"malformed"``; it is never treated as fresh.
+    """
+    value = fm.get("stale_after")
+    if value is None or value == "" or value == []:
+        return None
+    stale_after = parse_timestamp(value)
+    if stale_after is None:
+        return "malformed"
+    return "stale" if _as_utc(now) >= stale_after else "fresh"
+
+
+def lifecycle(fm: dict[str, Any]) -> tuple[str, str | None]:
+    """The §5.4 lifecycle of one concept as ``(status, superseded_by)``.
+
+    ``status`` defaults to ``"stable"`` when absent, null, or empty. Any
+    other string is kept as written, so an unknown status is not stable.
+    ``superseded_by`` is the raw path value (resolve it with
+    ``resolve_path_field``), or ``None``.
+    """
+    raw_status = fm.get("status")
+    if raw_status is None or raw_status == "" or raw_status == []:
+        status = "stable"
+    elif isinstance(raw_status, str):
+        status = raw_status.strip()
+    else:
+        status = str(raw_status)
+
+    superseded = fm.get("superseded_by")
+    if isinstance(superseded, str) and superseded.strip():
+        return status, superseded.strip()
+    return status, None
+
+
+def is_current_status(status: str) -> bool:
+    """Whether a lifecycle status counts as current knowledge (§5.4)."""
+    return status == "stable"
 
 
 def _check_root_index_frontmatter(

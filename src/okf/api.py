@@ -24,14 +24,18 @@ from okf.core import (
     check_conformance,
     check_file,
     dump_frontmatter,
+    freshness,
+    is_current_status,
     is_outside_bundle,
     iter_concept_candidates,
     iter_path_fields,
+    lifecycle,
     parse_frontmatter,
     parse_md_with_frontmatter,
     parse_okf_version,
     resolve_path_field,
     resolve_uri_ref,
+    trust_tier,
     yaml_val,
 )
 
@@ -82,6 +86,10 @@ class ConceptContent:
     raw: str
     id: str = ""
     links: list[dict[str, Any]] = field(default_factory=list)
+    trust: str = "unverified"
+    fresh: str | None = None
+    status: str = "stable"
+    superseded_by: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1063,6 +1071,57 @@ class Bundle:
             for concept_id, record in self._concepts()
         ]
 
+    def _detail(
+        self,
+        concept_id: str,
+        record: _ConceptRecord,
+        now: datetime | None,
+    ) -> dict[str, Any]:
+        """One concept's listing entry plus its §5 metadata."""
+        fm = record.frontmatter
+        status, superseded = lifecycle(fm)
+        entry: dict[str, Any] = _entry(concept_id, fm)
+        entry.update(
+            {
+                "status": status,
+                "trust": trust_tier(fm, now),
+                "fresh": freshness(fm, now),
+                "superseded_by": (
+                    self._resolve_ref(record.rel, superseded, path_field=True)
+                    if superseded is not None
+                    else None
+                ),
+            }
+        )
+        return entry
+
+    def details(
+        self,
+        now: datetime | None = None,
+        *,
+        current_only: bool = False,
+        status: str | None = None,
+        include_frontmatter: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Sorted listing entries with trust, freshness, and lifecycle (§5).
+
+        Each entry has the ``entries()`` keys plus ``status``, ``trust``,
+        ``fresh`` (``None`` when ``stale_after`` is absent), and
+        ``superseded_by`` (a resolved bundle-relative path, or ``None``).
+        """
+        status_norm = status.casefold() if status is not None else None
+        output = []
+        for concept_id, record in self._concepts():
+            detail = self._detail(concept_id, record, now)
+            if current_only and not is_current_status(detail["status"]):
+                continue
+            if status_norm is not None and detail["status"].casefold() != status_norm:
+                continue
+            if include_frontmatter:
+                detail["frontmatter"] = record.frontmatter
+            output.append(detail)
+        return output
+
     def search(
         self,
         query: str = "",
@@ -1070,13 +1129,16 @@ class Bundle:
         type_: str | None = None,
         filters: dict[str, Any] | None = None,
         limit: int | None = 20,
-    ) -> list[dict[str, str]]:
+        current_only: bool = False,
+        status: str | None = None,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
         """Find concepts by words in the ID or any frontmatter value.
 
         Each word of ``query`` is matched case-insensitively as a substring
         of the ID, type, title, description, tags and every other
         frontmatter value (nested values included; dates and numbers are
-        matched as their text; ``generated`` and ``verified`` are skipped).
+        matched as their text; provenance and lifecycle keys are skipped).
         Results rank by how many words they match, then by field weight
         (ID and title weigh more than tags and description, which weigh
         more than other keys); a field equal to the whole query earns a
@@ -1089,14 +1151,21 @@ class Bundle:
                 is case-insensitive; a list-valued key matches when it
                 contains the value.
             limit: Maximum results; ``None`` for all, negatives mean none.
+            current_only: Only concepts that count as current knowledge,
+                i.e. ``status: stable`` (the default when absent). Unknown
+                statuses are excluded.
+            status: Only concepts whose lifecycle status equals this,
+                case-insensitively. An absent status counts as ``stable``.
+            now: Instant for freshness; defaults to the current time.
 
         Returns:
-            Entries shaped like ``entries()``, best match first.
+            Entries shaped like ``details()``, best match first.
         """
         terms = query.casefold().split()
         whole = " ".join(terms)
         type_norm = type_.casefold() if type_ is not None else None
-        ranked: list[tuple[int, int, str, dict[str, str]]] = []
+        status_norm = status.casefold() if status is not None else None
+        ranked: list[tuple[int, int, str, dict[str, Any]]] = []
         for concept_id, record in self._concepts():
             fm = record.frontmatter
             if type_norm is not None:
@@ -1108,6 +1177,11 @@ class Bundle:
                 _filter_equal(fm.get(key), expected)
                 for key, expected in filters.items()
             ):
+                continue
+            concept_status = lifecycle(fm)[0]
+            if current_only and not is_current_status(concept_status):
+                continue
+            if status_norm is not None and concept_status.casefold() != status_norm:
                 continue
 
             matched = 0
@@ -1124,7 +1198,9 @@ class Bundle:
                 continue
             if terms and any(text == whole for _weight, text in record.search_fields):
                 score += _WHOLE_VALUE_BONUS
-            ranked.append((-matched, -score, concept_id, _entry(concept_id, fm)))
+            ranked.append(
+                (-matched, -score, concept_id, self._detail(concept_id, record, now))
+            )
 
         ranked.sort(key=lambda row: (row[0], row[1], row[2]))
         results = [row[3] for row in ranked]
@@ -1132,7 +1208,13 @@ class Bundle:
             return results
         return results[: max(limit, 0)]
 
-    def read(self, concept_id: str, *, section: str | None = None) -> ConceptContent:
+    def read(
+        self,
+        concept_id: str,
+        *,
+        section: str | None = None,
+        now: datetime | None = None,
+    ) -> ConceptContent:
         """Read one concept, or only one of its sections.
 
         With ``section``, ``body`` holds just that section: the heading line
@@ -1146,6 +1228,12 @@ class Bundle:
         relative to this concept, ``exists`` false when the bundle has no
         concept at that path. Links to reserved files, outside the bundle,
         to external URLs or to anchors are omitted.
+
+        ``trust``, ``fresh``, ``status``, and ``superseded_by`` are the §5
+        signals, computed at read time. ``fresh`` is ``None`` when
+        ``stale_after`` is absent; ``superseded_by`` is a resolved
+        bundle-relative path or ``None``. Pass ``now`` to fix the instant
+        used for freshness.
 
         Raises:
             ValueError: Unsafe or reserved ID, or the section does not exist.
@@ -1171,12 +1259,22 @@ class Bundle:
                     f"Available sections: {available}"
                 )
             body = part
+
+        status, superseded = lifecycle(fm)
         return ConceptContent(
             frontmatter=fm,
             body=body,
             raw=raw,
             id=rel[:-3],
             links=self._concept_links(rel, body, fm),
+            trust=trust_tier(fm, now),
+            fresh=freshness(fm, now),
+            status=status,
+            superseded_by=(
+                self._resolve_ref(rel, superseded, path_field=True)
+                if superseded is not None
+                else None
+            ),
         )
 
     def _exists_in_bundle(self, resolved: str) -> bool:
@@ -1393,6 +1491,30 @@ def list_entries(bundle_dir: str | Path) -> list[dict[str, str]]:
     return Bundle.open(bundle_dir).entries()
 
 
+def list_details(
+    bundle_dir: str | Path,
+    *,
+    now: datetime | None = None,
+    current_only: bool = False,
+    status: str | None = None,
+    include_frontmatter: bool = False,
+) -> list[dict[str, Any]]:
+    """List every concept with its trust, freshness, and lifecycle signals.
+
+    Returns the ``list_entries`` shape plus ``status``, ``trust``, ``fresh``,
+    and ``superseded_by``. See ``Bundle.details``.
+
+    Raises:
+        ValueError: If the directory is not a valid OKF bundle.
+    """
+    return Bundle.open(bundle_dir).details(
+        now=now,
+        current_only=current_only,
+        status=status,
+        include_frontmatter=include_frontmatter,
+    )
+
+
 def search(
     bundle_dir: str | Path,
     query: str = "",
@@ -1400,18 +1522,31 @@ def search(
     type_: str | None = None,
     filters: dict[str, Any] | None = None,
     limit: int | None = 20,
-) -> list[dict[str, str]]:
+    current_only: bool = False,
+    status: str | None = None,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
     """Search a bundle once. See ``Bundle.search`` for matching and ranking.
 
     For repeated searches, open a ``Bundle`` and call ``search`` on it.
     """
     return Bundle.open(bundle_dir).search(
-        query, type_=type_, filters=filters, limit=limit
+        query,
+        type_=type_,
+        filters=filters,
+        limit=limit,
+        current_only=current_only,
+        status=status,
+        now=now,
     )
 
 
 def show_concept(
-    bundle_dir: str | Path, concept_id: str, *, section: str | None = None
+    bundle_dir: str | Path,
+    concept_id: str,
+    *,
+    section: str | None = None,
+    now: datetime | None = None,
 ) -> ConceptContent:
     """Read a concept by its ID from an OKF bundle.
 
@@ -1419,16 +1554,18 @@ def show_concept(
         bundle_dir: Path to an OKF bundle directory.
         concept_id: Concept ID (e.g. ``tables/orders``).
         section: Optional heading; return only that section as ``body``.
+        now: Instant for freshness; defaults to the current time.
 
     Returns:
-        ConceptContent with parsed frontmatter, body, and raw text.
+        ConceptContent with parsed frontmatter, body, raw text, and the §5
+        trust, freshness, and lifecycle signals.
 
     Raises:
         ValueError: If bundle is not conformant, the ID is unsafe or
             reserved, or the section does not exist.
         FileNotFoundError: If concept file does not exist.
     """
-    return Bundle.open(bundle_dir).read(concept_id, section=section)
+    return Bundle.open(bundle_dir).read(concept_id, section=section, now=now)
 
 
 def _render_concept(frontmatter: dict[str, Any], body: str) -> str:

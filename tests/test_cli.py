@@ -1,5 +1,6 @@
 """CLI tests — only typer-specific behavior (exit codes, error messages)."""
 
+import json
 from pathlib import Path
 
 from typer.testing import CliRunner
@@ -282,6 +283,57 @@ def test_list_falls_back_to_stem_for_missing_title(tmp_path: Path):
     assert "bad" in result.output
 
 
+def test_list_shows_status_and_current_hides_non_stable(tmp_path: Path):
+    d = tmp_path / "bundle"
+    d.mkdir()
+    _write(
+        d,
+        {
+            "stable.md": "---\ntype: Metric\n---\n\nStable.\n",
+            "deprecated.md": (
+                "---\ntype: Metric\nstatus: deprecated\n---\n\nDeprecated.\n"
+            ),
+            "unknown.md": "---\ntype: Metric\nstatus: weird\n---\n\nUnknown.\n",
+        },
+    )
+
+    all_entries = runner.invoke(app, ["list", str(d)])
+    current_entries = runner.invoke(app, ["list", str(d), "--current"])
+
+    assert all_entries.exit_code == 0
+    assert "Status" in all_entries.output
+    assert "deprecated" in all_entries.output
+    assert "weird" in all_entries.output
+    assert current_entries.exit_code == 0
+    assert "stable" in current_entries.output
+    assert "deprecated" not in current_entries.output
+    assert "unknown" not in current_entries.output
+
+
+def test_list_json_includes_full_and_computed_metadata(tmp_path: Path):
+    d = tmp_path / "bundle"
+    d.mkdir()
+    _write(
+        d,
+        {
+            "metric.md": (
+                "---\ntype: Metric\ntitle: Revenue\n"
+                "verified: {by: 'human:alice', at: '2026-06-25T00:00:00Z'}\n"
+                "stale_after: '2026-12-31'\ntags: [finance]\n---\n\nBody.\n"
+            ),
+        },
+    )
+
+    result = runner.invoke(app, ["list", str(d), "--json"])
+
+    assert result.exit_code == 0, result.output
+    entry = json.loads(result.output)[0]
+    assert entry["trust"] == "human-reviewed"
+    assert entry["status"] == "stable"
+    assert entry["fresh"] in {"fresh", "stale"}
+    assert entry["frontmatter"]["tags"] == ["finance"]
+
+
 # ---------------------------------------------------------------------------
 # read — exit codes & error messages
 # ---------------------------------------------------------------------------
@@ -295,6 +347,30 @@ def test_read_not_found_shows_path(tmp_path: Path):
     result = runner.invoke(app, ["read", str(d), "tables/customers"])
     assert result.exit_code == 1
     assert "not found" in result.output
+
+
+def test_read_shows_computed_trust_freshness_and_status(tmp_path: Path):
+    d = tmp_path / "bundle"
+    d.mkdir()
+    _write(
+        d,
+        {
+            "metrics/revenue.md": (
+                "---\ntype: Metric\nverified: "
+                "{by: 'human:alice', at: '2026-06-25T00:00:00Z'}\n"
+                "stale_after: 'not-a-date'\nstatus: deprecated\n"
+                "superseded_by: /metrics/new.md\n---\n\nBody.\n"
+            ),
+        },
+    )
+
+    result = runner.invoke(app, ["read", str(d), "metrics/revenue"])
+
+    assert result.exit_code == 0, result.output
+    assert "Trust: human-reviewed" in result.output
+    assert "Freshness: malformed" in result.output
+    assert "Status: deprecated" in result.output
+    assert "Superseded by: metrics/new.md" in " ".join(result.output.split())
 
 
 def test_read_reserved_shows_error(tmp_path: Path):

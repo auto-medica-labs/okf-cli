@@ -56,13 +56,13 @@ def _create_server(
     read_only = {"readOnlyHint": True}
 
     @mcp.tool(annotations=read_only)
-    def list_concepts() -> list[dict[str, str]]:
-        """List every concept ID with its type, title, and description.
+    def list_concepts() -> list[dict[str, Any]]:
+        """List concepts with type, title, description, and §5 signals.
 
         Large bundles return a long list; prefer `search` or `browse`.
         """
         loaded.refresh()
-        return loaded.entries()
+        return loaded.details()
 
     @mcp.tool(annotations=read_only)
     def search(
@@ -70,13 +70,15 @@ def _create_server(
         type: str | None = None,
         filters: dict[str, str] | None = None,
         limit: int = 20,
-    ) -> list[dict[str, str]]:
+        current_only: bool = False,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Find concepts by words in the ID, title, description, tags or any
         other frontmatter value.
 
         Each word in `query` is matched case-insensitively as a substring of
         the ID and of every frontmatter string value (dates and numbers are
-        matched as their text; `generated` and `verified` are ignored).
+        matched as their text; provenance and lifecycle keys are ignored).
         Concepts matching more words rank higher, then by field weight (ID
         and title > tags and description > other keys). `type` keeps only
         concepts of that type (case-insensitive). `filters` maps top-level
@@ -84,10 +86,20 @@ def _create_server(
         case-insensitively and all filters are ANDed; a list-valued key
         matches when it contains the value. Filter values must be strings.
         An empty `query` lists every concept passing the filters. `limit`
-        caps the number of results (default 20).
+        caps the number of results (default 20). `current_only` excludes
+        concepts whose status is not `stable` (including unknown statuses);
+        `status` filters to one lifecycle status. Results include `trust`,
+        `fresh`, `status`, and a resolved `superseded_by` path.
         """
         loaded.refresh()
-        return loaded.search(query, type_=type, filters=filters, limit=limit)
+        return loaded.search(
+            query,
+            type_=type,
+            filters=filters,
+            limit=limit,
+            current_only=current_only,
+            status=status,
+        )
 
     @mcp.tool(annotations=read_only)
     def browse(path: str = "") -> dict[str, Any]:
@@ -128,6 +140,10 @@ def _create_server(
             "id": concept.id,
             "body": concept.body,
             "links": concept.links,
+            "trust": concept.trust,
+            "fresh": concept.fresh,
+            "status": concept.status,
+            "superseded_by": concept.superseded_by,
         }
         if include_frontmatter:
             result["frontmatter"] = _jsonable(concept.frontmatter)
@@ -148,6 +164,10 @@ _TOOL_GUIDE = (
     "path fields (such as `resource` or `superseded_by`) are reported with "
     "the concept `id` to follow and an `exists` flag (false means the "
     "referenced concept is not in this bundle); `kind` says which. "
+    "List, search, and read results include computed trust, freshness, "
+    "lifecycle status, and the resolved replacement path when present. "
+    "An unverified concept is always labeled `unverified`; `current_only` "
+    "filters out every status except `stable`. "
     "`list_concepts` returns the whole listing and "
     "is best kept for small bundles — prefer `search` or `browse`. "
     "Tools re-read the bundle on every call, so files changed on disk are "

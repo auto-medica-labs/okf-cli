@@ -50,6 +50,10 @@ def test_mcp_tools_list_and_read_concepts(tmp_path: Path):
                 "type": "tables",
                 "title": "Orders",
                 "description": "Order records.",
+                "status": "stable",
+                "trust": "unverified",
+                "fresh": None,
+                "superseded_by": None,
             }
         ]
     }
@@ -58,6 +62,10 @@ def test_mcp_tools_list_and_read_concepts(tmp_path: Path):
         "id": "tables/orders",
         "body": "Details about orders.\n",
         "links": [],
+        "trust": "unverified",
+        "fresh": None,
+        "status": "stable",
+        "superseded_by": None,
     }
 
 
@@ -226,6 +234,35 @@ def test_mcp_search_matches_dates(tmp_path: Path):
 
     assert [e["id"] for e in result.structured_content["result"]] == ["tables/orders"]
     assert ignored.structured_content["result"] == []
+
+
+def test_mcp_search_exposes_lifecycle_and_current_filter(tmp_path: Path):
+    bundle_dir = tmp_path / "bundle"
+    files = {
+        "stable.md": "---\ntype: Metric\n---\n\nBody.\n",
+        "deprecated.md": "---\ntype: Metric\nstatus: deprecated\n---\n\nBody.\n",
+        "unknown.md": "---\ntype: Metric\nstatus: weird\n---\n\nBody.\n",
+    }
+    for rel, content in files.items():
+        path = bundle_dir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    server = _create_server(bundle_dir)
+
+    async def call_tools():
+        async with Client(server) as client:
+            all_concepts = await client.call_tool("search")
+            current = await client.call_tool("search", {"current_only": True})
+        return all_concepts, current
+
+    all_concepts, current = asyncio.run(call_tools())
+
+    assert {item["status"] for item in all_concepts.structured_content["result"]} == {
+        "stable",
+        "deprecated",
+        "weird",
+    }
+    assert [item["id"] for item in current.structured_content["result"]] == ["stable"]
 
 
 def test_mcp_tools_see_files_written_after_start(tmp_path: Path):

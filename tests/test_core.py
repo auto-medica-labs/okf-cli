@@ -1,6 +1,7 @@
 """Unit tests for shared OKF parsing, formatting, and conformance helpers."""
 
 import json
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
@@ -10,14 +11,18 @@ from okf.core import (
     allows_root_fallback,
     build_frontmatter,
     check_conformance,
+    freshness,
     is_outside_bundle,
     iter_path_fields,
+    lifecycle,
     parse_frontmatter,
     parse_md,
     parse_md_with_frontmatter,
     parse_okf_version,
+    parse_timestamp,
     resolve_path_field,
     resolve_uri_ref,
+    trust_tier,
     yaml_val,
 )
 
@@ -555,3 +560,112 @@ def test_allows_root_fallback_only_for_02_or_earlier():
     assert allows_root_fallback((0, 1)) is True
     assert allows_root_fallback((0, 3)) is False
     assert allows_root_fallback((1, 0)) is False
+
+
+# --- provenance, trust, freshness, and lifecycle (§5) ---
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("2026-06-30", datetime(2026, 6, 30, tzinfo=UTC)),
+        ("2026-06-30T14:00:00Z", datetime(2026, 6, 30, 14, tzinfo=UTC)),
+        (
+            "2026-06-30T16:00:00+02:00",
+            datetime(2026, 6, 30, 14, tzinfo=UTC),
+        ),
+        (date(2026, 6, 30), datetime(2026, 6, 30, tzinfo=UTC)),
+        (
+            datetime(2026, 6, 30, 16, tzinfo=UTC),
+            datetime(2026, 6, 30, 16, tzinfo=UTC),
+        ),
+    ],
+)
+def test_parse_timestamp_accepts_rfc3339_and_yaml_native(value, expected):
+    assert parse_timestamp(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2026-06-30T14:00:00",
+        "2026-02-30",
+        "2026-06-30T14:00Z",
+        "not-a-date",
+        20260630,
+        datetime(2026, 6, 30, 14),
+    ],
+)
+def test_parse_timestamp_rejects_malformed_values(value):
+    assert parse_timestamp(value) is None
+
+
+def test_trust_tier_normalizes_bare_verification_and_uses_current_events():
+    assert (
+        trust_tier(
+            {
+                "generated": {"at": "2026-06-20T00:00:00Z"},
+                "verified": {"by": "human:alice", "at": "2026-06-25T00:00:00Z"},
+            }
+        )
+        == "human-reviewed"
+    )
+    assert (
+        trust_tier(
+            {
+                "generated": {"at": "2026-06-25"},
+                "verified": [
+                    {"by": "human:alice", "at": "2026-06-20"},
+                    {"by": "process:nightly", "at": "2026-06-26"},
+                ],
+            }
+        )
+        == "machine-confirmed"
+    )
+
+
+def test_trust_tier_ignores_incomplete_events():
+    assert (
+        trust_tier(
+            {
+                "verified": [
+                    {"by": "human:alice"},
+                    {"at": "2026-06-26"},
+                    {"by": "human:bob", "at": "invalid"},
+                ]
+            }
+        )
+        == "unverified"
+    )
+
+
+def test_trust_tier_without_generated_uses_any_valid_verification():
+    assert (
+        trust_tier({"verified": {"by": "process:nightly", "at": "2026-06-26"}})
+        == "machine-confirmed"
+    )
+    assert trust_tier({"verified": {"by": "human:", "at": "2026-06-26"}}) == (
+        "machine-confirmed"
+    )
+
+
+def test_freshness_distinguishes_missing_fresh_stale_and_malformed():
+    now = datetime(2026, 6, 30, tzinfo=UTC)
+
+    assert freshness({}, now) is None
+    assert freshness({"stale_after": None}, now) is None
+    assert freshness({"stale_after": ""}, now) is None
+    assert freshness({"stale_after": []}, now) is None
+    assert freshness({"stale_after": "2026-07-01"}, now) == "fresh"
+    assert freshness({"stale_after": "2026-06-30"}, now) == "stale"
+    assert freshness({"stale_after": "not-a-date"}, now) == "malformed"
+
+
+def test_lifecycle_defaults_and_preserves_unknown_status():
+    assert lifecycle({}) == ("stable", None)
+    assert lifecycle({"status": []}) == ("stable", None)
+    assert lifecycle({"status": "", "superseded_by": "/new.md"}) == (
+        "stable",
+        "/new.md",
+    )
+    assert lifecycle({"status": "weird", "superseded_by": 2}) == ("weird", None)

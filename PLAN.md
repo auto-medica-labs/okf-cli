@@ -1,6 +1,6 @@
 # PLAN — Bring okf-cli to OKF v0.3
 
-Status: P0–P1 complete; P2 next; P3–P4 proposed
+Status: P0–P2 complete; P3–P4 proposed
 Spec anchor: `SPEC/OKF_SPEC_V0_3.md`
 Supersedes the v0.2 anchor in `README.md`, `wiki/domain-model.md`, and command help text.
 
@@ -95,20 +95,24 @@ Tests: new `tests/test_core.py` resolution cases; `tests/test_api.py` `TestReadL
 
 ### P2 — Provenance, trust, freshness, lifecycle (§5)
 
-Add parsers and expose them through the API and CLI. No new mandatory fields.
+**Status: complete.** Added §5 timestamp/trust/freshness/lifecycle parsers and
+exposed computed signals through API reads/search/details, `list`/`read`, and
+MCP. `list --current` excludes all non-stable and unknown statuses; `list
+--json` includes full frontmatter and computed metadata. Full suite: 304
+passed; `ruff check` and `ruff format --check` clean.
 
-- [ ] `core.parse_timestamp(value) -> datetime | None` per §5: RFC 3339 date-time with offset, or `full-date` → start of that day UTC; accept YAML-native timestamps. Reject date-time without offset.
-- [ ] `core.trust_tier(fm, now) -> "unverified" | "machine-confirmed" | "human-reviewed"` per §5.3:
+- [x] `core.parse_timestamp(value) -> datetime | None` per §5: RFC 3339 date-time with offset, or `full-date` → start of that day UTC; accept YAML-native timestamps. Reject date-time without offset.
+- [x] `core.trust_tier(fm, now) -> "unverified" | "machine-confirmed" | "human-reviewed"` per §5.3:
   - normalize a bare `verified` mapping to a one-item list;
   - ignore events missing `by` or `at`;
   - keep only *current* events (`at >= generated.at`, or `generated` absent);
   - `human:<id>` → human-reviewed; any other scheme → machine-confirmed.
-- [ ] `core.freshness(fm, now) -> "fresh" | "stale" | "malformed"` per §5.5; absent/null/empty = no opinion.
-- [ ] `core.lifecycle(fm) -> (status, superseded_by)` per §5.4: default `stable`; unknown status is **not** stable; resolve `superseded_by`.
-- [ ] Surface on `ConceptContent`: `trust`, `fresh`, `status`, `superseded_by` (computed at read time; `now` injectable for tests).
-- [ ] `okf list` gains `--current` (hide deprecated/non-stable), `--json` (full metadata), and a `Status` column; default shows everything so nothing silently disappears.
-- [ ] `Bundle.search` gains `current_only: bool = False` and a `status` filter that applies the unknown-status rule.
-- [ ] MCP `search`/`read_concept` expose the same fields; never present an unverified concept as verified.
+- [x] `core.freshness(fm, now) -> "fresh" | "stale" | "malformed"` per §5.5; absent/null/empty = no opinion.
+- [x] `core.lifecycle(fm) -> (status, superseded_by)` per §5.4: default `stable`; unknown status is **not** stable; resolve `superseded_by`.
+- [x] Surface on `ConceptContent`: `trust`, `fresh`, `status`, `superseded_by` (computed at read time; `now` injectable for tests).
+- [x] `okf list` gains `--current` (hide deprecated/non-stable), `--json` (full metadata), and a `Status` column; default shows everything so nothing silently disappears.
+- [x] `Bundle.search` gains `current_only: bool = False` and a `status` filter that applies the unknown-status rule.
+- [x] MCP `search`/`read_concept` expose the same fields; never present an unverified concept as verified.
 
 Acceptance:
 

@@ -1,5 +1,6 @@
 """Tests for the okf Python API."""
 
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -15,6 +16,7 @@ from okf.api import (
     convert_content,
     convert_file,
     list_concepts,
+    list_details,
     list_entries,
     reindex,
     search,
@@ -1909,6 +1911,82 @@ class TestBundleOpen:
 
         assert bundle.refresh() is True
         assert bundle.entries()[0]["title"] == "ImDecHeader"
+
+
+class TestTrustFreshnessLifecycle:
+    def test_read_exposes_trust_freshness_and_lifecycle(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        now = datetime(2026, 6, 30, tzinfo=UTC)
+        _write(
+            d,
+            {
+                "metrics/income.md": (
+                    "---\ntype: Metric\ntitle: Income\n"
+                    "generated: {by: agent:test, at: '2026-06-20T00:00:00Z'}\n"
+                    "verified: {by: 'human:alice', at: '2026-06-25T00:00:00Z'}\n"
+                    "stale_after: '2026-12-31T00:00:00Z'\n---\n\nBody.\n"
+                ),
+                "computations/profit.md": (
+                    "---\ntype: Attested Computation\ntitle: Profit\n"
+                    "generated: {by: agent:test, at: '2026-06-10'}\n"
+                    "verified: {by: 'process:nightly', at: '2026-06-12'}\n"
+                    "stale_after: '2026-06-15'\n---\n\nBody.\n"
+                ),
+                "metrics/retired.md": (
+                    "---\ntype: Metric\nstatus: deprecated\n"
+                    "superseded_by: /metrics/income.md\n---\n\nBody.\n"
+                ),
+                "metrics/unknown.md": (
+                    "---\ntype: Metric\nstatus: weird\n---\n\nBody.\n"
+                ),
+            },
+        )
+        bundle = Bundle.open(d)
+
+        income = bundle.read("metrics/income", now=now)
+        profit = bundle.read("computations/profit", now=now)
+        retired = bundle.read("metrics/retired", now=now)
+
+        assert (income.trust, income.fresh, income.status) == (
+            "human-reviewed",
+            "fresh",
+            "stable",
+        )
+        assert (profit.trust, profit.fresh) == ("machine-confirmed", "stale")
+        assert (retired.status, retired.superseded_by) == (
+            "deprecated",
+            "metrics/income.md",
+        )
+
+    def test_details_and_search_current_status_filters(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "stable.md": "---\ntype: Metric\n---\n\nBody.\n",
+                "deprecated.md": (
+                    "---\ntype: Metric\nstatus: deprecated\n---\n\nBody.\n"
+                ),
+                "unknown.md": "---\ntype: Metric\nstatus: weird\n---\n\nBody.\n",
+            },
+        )
+        bundle = Bundle.open(d)
+
+        assert [entry["id"] for entry in bundle.details()] == [
+            "deprecated",
+            "stable",
+            "unknown",
+        ]
+        assert [entry["id"] for entry in bundle.search(current_only=True)] == ["stable"]
+        assert [entry["id"] for entry in bundle.search(status="stable")] == ["stable"]
+        assert [entry["id"] for entry in list_details(d, include_frontmatter=True)] == [
+            "deprecated",
+            "stable",
+            "unknown",
+        ]
+        assert list_details(d, include_frontmatter=True)[1]["frontmatter"] == {
+            "type": "Metric"
+        }
 
 
 class TestSearch:
