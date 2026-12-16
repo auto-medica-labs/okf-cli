@@ -1293,6 +1293,9 @@ class Bundle:
         if not path.is_file():
             raise FileNotFoundError(f"Concept '{concept_id}' not found")
         rel = posixpath.normpath(path.relative_to(self.path).as_posix())
+        record = self._records.get(rel)
+        if record is None or record.concept_id is None:
+            raise FileNotFoundError(f"Concept '{concept_id}' not found")
 
         raw = path.read_text(encoding="utf-8")
         fm = parse_frontmatter(raw) or {}
@@ -1490,7 +1493,7 @@ class Bundle:
         """Resolve one link or path field, applying §12.1 when allowed."""
         resolve = resolve_path_field if path_field else resolve_uri_ref
         resolved = resolve(rel, value)
-        if not self._root_fallback:
+        if not path_field or not self._root_fallback:
             return resolved
         if value.strip().startswith("/"):
             return resolved

@@ -1142,6 +1142,23 @@ class TestShowConcept:
         with pytest.raises(FileNotFoundError):
             show_concept(dst, "tables/nope")
 
+    def test_non_concepts_and_dotpaths_cannot_be_read(self, tmp_path: Path):
+        d = tmp_path / "bundle"
+        _write(
+            d,
+            {
+                "README.md": "Plain text, not a concept.\n",
+                ".private/secret.md": "Hidden from the bundle scan.\n",
+            },
+        )
+        loaded = Bundle.open(d)
+
+        assert loaded.ids() == []
+        with pytest.raises(FileNotFoundError):
+            loaded.read("README")
+        with pytest.raises(FileNotFoundError):
+            loaded.read(".private/secret")
+
     def test_reserved_rejected(self, tmp_path: Path):
         src = tmp_path / "src"
         dst = tmp_path / "out"
@@ -2545,13 +2562,15 @@ class TestReadLinks:
             }
         ]
 
-    def test_root_fallback_applies_without_a_declared_version(self, tmp_path: Path):
+    def test_root_fallback_applies_to_path_fields_without_a_declared_version(
+        self, tmp_path: Path
+    ):
         d = tmp_path / "kb"
         _write(
             d,
             {
-                "a/b.md": "---\ntype: T\n---\n\n[x](tables/x.md)\n",
-                "tables/x.md": "---\ntype: T\n---\n\nBody.\n",
+                "a/b.md": "---\ntype: T\nresource: tables/x.md\n---\n\nBody.\n",
+                "tables/x.md": "---\ntype: T\n---\n\nTarget.\n",
             },
         )
         bundle = Bundle.open(d)
@@ -2561,6 +2580,29 @@ class TestReadLinks:
                 "target": "tables/x.md",
                 "id": "tables/x",
                 "exists": True,
+                "kind": "path_field",
+                "field": "resource",
+            }
+        ]
+
+    def test_root_fallback_does_not_apply_to_body_links_without_a_version(
+        self, tmp_path: Path
+    ):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "a/b.md": "---\ntype: T\n---\n\n[x](tables/x.md)\n",
+                "tables/x.md": "---\ntype: T\n---\n\nTarget.\n",
+            },
+        )
+        bundle = Bundle.open(d)
+
+        assert bundle.read("a/b").links == [
+            {
+                "target": "tables/x.md",
+                "id": "a/tables/x",
+                "exists": False,
                 "kind": "link",
             }
         ]

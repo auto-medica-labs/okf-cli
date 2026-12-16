@@ -11,8 +11,9 @@
   - `TestReindex` — index rebuild via `api.reindex()`: stale root/subdir indexes emptied and reported, new subdirs, idempotence, `okf_version` retention, non-conformant rejection
   - `TestBundleOpen` — `Bundle.open`, ordering parity with `list_*`, conformance gating, empty bundles; `refresh()` detects added/changed/removed files, a failed refresh keeps the previous state
   - `TestSearch` — word matching and ranking, Thai and symbol text, date/number scalar match, provenance/lifecycle keys excluded, case-insensitive `type_` and `filters`, limit
+  - `TestShowConcept` — concept lookup, conformance gating, path traversal protection, and rejection of non-concepts/dot-path files
   - `TestReadSection` — section extraction (nested headings kept, headings in code fences ignored, missing-section error), link-style IDs, unsafe/reserved IDs
-  - `TestReadLinks` — resolved body links and §6.2 path-field edges, percent-decoding, dedup, `exists`, reserved/outside targets omitted, links scoped to the returned section, §12.1 root fallback gated on the declared version
+  - `TestReadLinks` — resolved body links and §6.2 path-field edges, percent-decoding, dedup, `exists`, reserved/outside targets omitted, links scoped to the returned section, and §12.1 root fallback only for path fields in unversioned/older bundles
   - `TestTrustFreshnessLifecycle` — current verification tiers, freshness, unknown lifecycle status, and resolved replacements
   - `TestComputation` — inline/file locators, parameters, non-blocking contract warnings, and outside-root refusal
   - `TestListdir` / `TestBrowse` — concepts and subdirectories with full paths, dot-segment normalization, synthesized/preferred existing `index.md`, error cases
@@ -97,9 +98,9 @@ uv run pytest -q
 - Attested Computation contracts warn rather than reject for malformed
   parameters and never execute located code.
 - `list`/`read` hard failure on non-conformant bundles.
-- `read` path traversal guard.
+- `read` path traversal guard and rejection of non-concept/dot-path files.
 - Link checking: `resolve_uri_ref` path resolution, `--strict` fatal mode, missing/out-of-bundle targets.
-- Bundle-graph edges: body links (`kind: "link"`) and path fields (`kind: "path_field"` with `field`, including non-markdown assets), percent-decoded targets, missing targets as `exists: false`, and the §12.1 root fallback only for unversioned/older bundles.
+- Bundle-graph edges: body links (`kind: "link"`) and path fields (`kind: "path_field"` with `field`, including non-markdown assets), percent-decoded targets, missing targets as `exists: false`, and the §12.1 root fallback for path fields only in unversioned/older bundles.
 - `--dry-run`: no files written, warnings still reported, `--force` does not alter existing output. A failed forced rebuild preserves the existing output.
 
 Primary evidence: `tests/test_api.py`, `tests/test_core.py`, `tests/test_cli.py`.
