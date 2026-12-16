@@ -1309,6 +1309,18 @@ class TestValidate:
         result = validate(d)
         assert result.ok
 
+    def test_newer_root_okf_version_warns_but_is_consumable(self, tmp_path: Path):
+        d = tmp_path / "bundle"
+        d.mkdir()
+        _write(d, {"tables/a.md": "---\ntype: ref\n---\n\nBody."})
+        (d / "index.md").write_text('---\nokf_version: "0.4"\n---\n\n# Contents')
+
+        result = validate(d)
+
+        assert result.ok
+        assert any("newer than supported 0.3" in warning for warning in result.warnings)
+        assert Bundle.open(d).ids() == ["tables/a"]
+
     def test_root_index_md_bundle_metadata_ok(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
@@ -2008,6 +2020,7 @@ class TestComputation:
         )
 
         result = Bundle.open(d).computation("computations/revenue")
+        read_result = Bundle.open(d).read("computations/revenue")
 
         assert result.concept_id == "computations/revenue"
         assert result.runtime == "bigquery"
@@ -2017,6 +2030,7 @@ class TestComputation:
         assert result.text == "SELECT @year"
         assert result.path is None
         assert result.attestable is True
+        assert read_result.attestable is True
 
     def test_computation_file_is_resolved_and_read_inside_bundle(self, tmp_path: Path):
         d = tmp_path / "kb"
@@ -2603,8 +2617,8 @@ class TestValidateConcept:
         assert not result.ok
         assert "cannot be written as YAML" in result.errors[0]
 
-    def test_rejects_values_that_break_the_block(self):
-        assert not validate_concept({"type": "X", "note": "a\n---\nb"}, "").ok
+    def test_multiline_values_keep_indented_delimiter_text(self):
+        assert validate_concept({"type": "X", "note": "a\n---\nb"}, "").ok
 
 
 class TestWriteConcept:

@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 from okf.core import (
+    DuplicateFrontmatterKeyError,
     allows_root_fallback,
     build_frontmatter,
     check_conformance,
@@ -258,6 +259,74 @@ def test_parse_frontmatter_rejects_non_dict():
     assert parse_frontmatter(text) is None
 
 
+@pytest.mark.parametrize("opening", ["----", "---foo", "--- "])
+def test_frontmatter_opening_delimiter_must_be_exact(opening: str):
+    text = f"{opening}\ntype: ref\n---\n\nBody."
+
+    assert parse_frontmatter(text) is None
+    fm, _title, _description, body = parse_md_with_frontmatter(text)
+    assert fm == {}
+    assert body == text
+
+
+def test_frontmatter_closing_delimiter_must_be_exact():
+    text = "---\ntype: ref\n --- \n\nBody."
+
+    assert parse_frontmatter(text) is None
+    fm, _title, _description, body = parse_md_with_frontmatter(text)
+    assert fm == {}
+    assert body == text
+    check = check_file("bad.md", text)
+    assert check.errors == ["unparseable YAML frontmatter"]
+
+
+def test_frontmatter_delimiters_accept_crlf():
+    text = "---\r\ntype: ref\r\n---\r\n\r\nBody."
+
+    assert parse_frontmatter(text) == {"type": "ref"}
+    assert parse_md_with_frontmatter(text)[3] == "Body."
+
+
+def test_parse_frontmatter_detects_duplicate_keys():
+    text = "---\ntype: ref\ntype: Metric\n---\n\nBody."
+
+    with pytest.raises(DuplicateFrontmatterKeyError, match="duplicate YAML key 'type'"):
+        parse_frontmatter(text)
+    assert check_file("duplicate.md", text).errors == [
+        "duplicate YAML key 'type' in frontmatter"
+    ]
+
+
+def test_check_conformance_reports_duplicate_key_message(tmp_path: Path):
+    (tmp_path / "duplicate.md").write_text("---\ntype: ref\ntype: Metric\n---\n\nBody.")
+
+    errors, warnings = check_conformance(tmp_path)
+
+    assert errors == ["duplicate.md: duplicate YAML key 'type' in frontmatter"]
+    assert warnings == []
+
+
+def test_parse_md_with_frontmatter_duplicate_key_is_rejected_in_strict_mode():
+    text = "---\ntype: ref\ntype: Metric\n---\n\nBody."
+
+    with pytest.raises(ValueError, match="duplicate YAML key 'type'"):
+        parse_md_with_frontmatter(text, strict=True)
+
+
+def test_parse_frontmatter_uses_yaml_12_core_boolean_values():
+    text = (
+        "---\nvalues: [yes, no, on, off, true, false]\n"
+        "generated_at: 2026-06-30T14:00:00Z\n---\n"
+    )
+
+    frontmatter = parse_frontmatter(text)
+
+    assert frontmatter == {
+        "values": ["yes", "no", "on", "off", True, False],
+        "generated_at": datetime(2026, 6, 30, 14, tzinfo=UTC),
+    }
+
+
 # --- check_conformance ---
 
 
@@ -292,7 +361,9 @@ def test_check_conformance_validates_reserved_frontmatter(tmp_path: Path):
 
     errors, warnings = check_conformance(tmp_path)
 
-    assert warnings == []
+    assert warnings == [
+        "nested/index.md: non-root index.md has unexpected frontmatter (§8)"
+    ]
     assert errors == [
         "log.md: log.md must not contain frontmatter (§9)",
         "nested/index.md: index.md must not contain frontmatter (§8)",
@@ -323,6 +394,18 @@ def test_check_conformance_warns_on_non_extension_root_index_key(tmp_path: Path)
     ]
 
 
+def test_check_conformance_warns_on_newer_okf_version(tmp_path: Path):
+    (tmp_path / "index.md").write_text('---\nokf_version: "0.4"\n---\n\n# Contents')
+
+    errors, warnings = check_conformance(tmp_path)
+
+    assert errors == []
+    assert warnings == [
+        "index.md: index.md declares OKF 0.4, newer than supported 0.3; "
+        "using best-effort consumption (§12)"
+    ]
+
+
 def test_check_conformance_rejects_invalid_root_index_metadata(tmp_path: Path):
     (tmp_path / "index.md").write_text(
         '---\nokf_version: "0.3"\ntitle: [not, a, string]\n---\n\n# Contents'
@@ -332,6 +415,41 @@ def test_check_conformance_rejects_invalid_root_index_metadata(tmp_path: Path):
 
     assert warnings == []
     assert errors == ["index.md: index.md frontmatter 'title' must be a string (§8.1)"]
+
+
+def test_check_conformance_rejects_unquoted_root_okf_version(tmp_path: Path):
+    (tmp_path / "index.md").write_text("---\nokf_version: 0.3\n---\n\n# Contents")
+
+    errors, warnings = check_conformance(tmp_path)
+
+    assert warnings == []
+    assert errors == [
+        "index.md: index.md frontmatter 'okf_version' must be a string (§8.1)"
+    ]
+
+
+def test_check_conformance_warns_on_unexpected_index_body(tmp_path: Path):
+    (tmp_path / "index.md").write_text(
+        '---\nokf_version: "0.3"\n---\n\n# Contents\n\nThis is prose.'
+    )
+
+    errors, warnings = check_conformance(tmp_path)
+
+    assert errors == []
+    assert warnings == [
+        "index.md: index.md line 3 contains content other than a link entry (§8)"
+    ]
+
+
+def test_check_conformance_warns_on_malformed_log_date_heading(tmp_path: Path):
+    (tmp_path / "log.md").write_text("# Update log\n\n## 2026/05/22\n* Changed.")
+
+    errors, warnings = check_conformance(tmp_path)
+
+    assert errors == []
+    assert warnings == [
+        "log.md: log.md date heading '2026/05/22' must use YYYY-MM-DD (§9)"
+    ]
 
 
 def test_check_conformance_ignores_dot_paths(tmp_path: Path):

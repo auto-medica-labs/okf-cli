@@ -1,4 +1,4 @@
-# Testing
+# Testing OKF v0.3 behavior
 
 ## Test suite map
 
@@ -13,6 +13,8 @@
   - `TestSearch` — word matching and ranking, Thai and symbol text, date/number scalar match, provenance/lifecycle keys excluded, case-insensitive `type_` and `filters`, limit
   - `TestReadSection` — section extraction (nested headings kept, headings in code fences ignored, missing-section error), link-style IDs, unsafe/reserved IDs
   - `TestReadLinks` — resolved body links and §6.2 path-field edges, percent-decoding, dedup, `exists`, reserved/outside targets omitted, links scoped to the returned section, §12.1 root fallback gated on the declared version
+  - `TestTrustFreshnessLifecycle` — current verification tiers, freshness, unknown lifecycle status, and resolved replacements
+  - `TestComputation` — inline/file locators, parameters, non-blocking contract warnings, and outside-root refusal
   - `TestListdir` / `TestBrowse` — concepts and subdirectories with full paths, dot-segment normalization, synthesized/preferred existing `index.md`, error cases
   - `TestValidateConcept` / `TestWriteConcept` — single-concept §11 checks, YAML round-trip validation, atomic write, unsafe/reserved IDs, `Bundle.write` refresh
   - `TestReindexStaleIndexes` — stale subdir/root indexes emptied and reported via `warnings`, `okf_version` retained
@@ -21,6 +23,8 @@
   - `TestConvertContent` — raw markdown conversion via `api.convert_content()`, no `generated` block, input frontmatter preservation
 - Core unit tests: `tests/test_core.py`
   - parsing helpers (`parse_md`, `parse_md_with_frontmatter`, `parse_frontmatter`)
+  - exact delimiters, duplicate-key errors, YAML 1.2 booleans with timestamps,
+    reserved index/log warnings, and newer-version warnings
   - frontmatter generation (`build_frontmatter`)
   - conformance engine (`check_conformance`)
   - §6 resolution (`resolve_uri_ref`, `resolve_path_field`, `iter_path_fields`) and §12.1 version gating
@@ -83,7 +87,13 @@ uv run pytest -q
 - Lenient parsing fallback when strict markdown format is missing.
 - Input frontmatter merging precedence: `type`/`generated` overwritten, `okf_version` dropped, input `title`/`description` override parsed body, malformed frontmatter fallback (normal) vs fatal (`--strict`).
 - Reserved filename differences between bundling and spec conformance.
-- Root `index.md` special allowance for `okf_version` only.
+- Root `index.md` supports the optional bundle metadata keys plus extensions.
+- Root `index.md` bundle metadata, newer-version best-effort warnings, index
+  body structure warnings, and `log.md` date-heading checks.
+- Trust tiers use only verification events current relative to `generated.at`;
+  malformed freshness is never reported as fresh.
+- Attested Computation contracts warn rather than reject for malformed
+  parameters and never execute located code.
 - `list`/`read` hard failure on non-conformant bundles.
 - `read` path traversal guard.
 - Link checking: `resolve_uri_ref` path resolution, `--strict` fatal mode, missing/out-of-bundle targets.

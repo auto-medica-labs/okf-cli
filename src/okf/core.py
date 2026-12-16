@@ -25,6 +25,55 @@ SPEC_RESERVED = frozenset({"index.md", "log.md"})
 # Optional bundle-root index.md metadata keys (§8.1).
 _ROOT_INDEX_STRING_KEYS = ("okf_version", "title", "description", "license")
 _VERSION_RE = re.compile(r"^\d+\.\d+$")
+_YAML_BOOL_TAG = "tag:yaml.org,2002:bool"
+_ATX_HEADING_RE = re.compile(r"^[ ]{0,3}#{1,6}[ \t]+(.+?)\s*#*[ \t]*$")
+_MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\([^)]+\)")
+_DATE_HEADING_CANDIDATE_RE = re.compile(
+    r"^\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}(?:[ \t].*)?$"
+)
+
+
+class DuplicateFrontmatterKeyError(ValueError):
+    """Raised when frontmatter repeats a YAML mapping key."""
+
+    def __init__(self, key: Any) -> None:
+        self.key = key
+        super().__init__(f"duplicate YAML key {key!r} in frontmatter")
+
+
+class _OKFLoader(yaml.SafeLoader):
+    """Safe YAML loader with YAML 1.2 booleans and duplicate-key checks.
+
+    PyYAML's default safe loader uses YAML 1.1 boolean spellings, so bare
+    ``yes``, ``no``, ``on``, and ``off`` become booleans. OKF uses the YAML
+    1.2 core boolean spellings; its timestamp resolver stays enabled.
+    """
+
+    yaml_implicit_resolvers = {
+        initial: [
+            (tag, resolver) for tag, resolver in resolvers if tag != _YAML_BOOL_TAG
+        ]
+        for initial, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+
+    def construct_mapping(self, node: yaml.Node, deep: bool = False) -> dict:
+        if isinstance(node, yaml.MappingNode):
+            self.flatten_mapping(node)
+            seen: set[Any] = set()
+            for key_node, _value_node in node.value:
+                key = self.construct_object(key_node, deep=deep)
+                try:
+                    if key in seen:
+                        raise DuplicateFrontmatterKeyError(key)
+                    seen.add(key)
+                except TypeError:
+                    # The safe constructor below will report unhashable keys.
+                    continue
+        return super().construct_mapping(node, deep=deep)
+
+
+_OKF_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
+_OKFLoader.add_implicit_resolver(_YAML_BOOL_TAG, _OKF_BOOL_RE, list("tTfF"))
 
 
 def yaml_val(v: str) -> str:
@@ -147,6 +196,95 @@ def parse_md(text: str) -> tuple[str, str, str]:
         return _parse_lenient(text)
 
 
+def _delimiter_line(line: str) -> str:
+    """Remove a line ending, but no other whitespace."""
+    if line.endswith("\r\n"):
+        return line[:-2]
+    if line.endswith(("\r", "\n")):
+        return line[:-1]
+    return line
+
+
+def _frontmatter_bounds(text: str) -> tuple[list[str], int] | None:
+    """Frontmatter lines and closing delimiter index, if fully delimited."""
+    lines = text.splitlines(keepends=True)
+    if not lines or _delimiter_line(lines[0]) != "---":
+        return None
+    for index in range(1, len(lines)):
+        if _delimiter_line(lines[index]) == "---":
+            return lines, index
+    return None
+
+
+def _body_without_frontmatter(text: str) -> str:
+    """Return the body after an exact frontmatter block, when present."""
+    bounds = _frontmatter_bounds(text)
+    if bounds is None:
+        return text
+    lines, closing = bounds
+    return "".join(lines[closing + 1 :]).lstrip("\r\n")
+
+
+def _atx_headings(text: str) -> Iterator[str]:
+    """Yield ATX heading titles outside fenced code blocks."""
+    fence: tuple[str, int] | None = None
+    for line in text.splitlines():
+        opening = re.match(r"^[ ]{0,3}(`{3,}|~{3,})", line)
+        if opening is not None:
+            marker_run = opening.group(1)
+            marker = marker_run[0]
+            if fence is None:
+                fence = (marker, len(marker_run))
+            elif fence[0] == marker:
+                closing = re.fullmatch(
+                    rf"[ ]{{0,3}}{re.escape(marker)}{{{fence[1]},}}[ \t]*",
+                    line,
+                )
+                if closing is not None:
+                    fence = None
+            continue
+        if fence is not None:
+            continue
+        match = _ATX_HEADING_RE.match(line)
+        if match is not None:
+            title = re.sub(r"[ \t]+#+[ \t]*$", "", match.group(1)).strip()
+            yield title
+
+
+def _check_index_body(rel: str, text: str) -> list[str]:
+    """Warnings for index body lines that are not headings or link entries."""
+    warnings: list[str] = []
+    for line_number, line in enumerate(_body_without_frontmatter(text).splitlines(), 1):
+        stripped = line.strip()
+        if (
+            not stripped
+            or _ATX_HEADING_RE.match(line)
+            or _MARKDOWN_LINK_RE.search(line)
+        ):
+            continue
+        warnings.append(
+            f"{rel} line {line_number} contains content other than a link entry (§8)"
+        )
+    return warnings
+
+
+def _check_log_headings(text: str) -> list[str]:
+    """Warn when date-like log headings are not valid ``YYYY-MM-DD`` dates."""
+    warnings: list[str] = []
+    for title in _atx_headings(_body_without_frontmatter(text)):
+        if not _DATE_HEADING_CANDIDATE_RE.fullmatch(title):
+            continue
+        try:
+            valid = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", title))
+            if valid:
+                date.fromisoformat(title)
+        except ValueError:
+            valid = False
+        if not valid:
+            warnings.append(f"log.md date heading '{title}' must use YYYY-MM-DD (§9)")
+    return warnings
+
+
 def parse_md_with_frontmatter(
     text: str,
     *,
@@ -154,71 +292,69 @@ def parse_md_with_frontmatter(
 ) -> tuple[dict[str, Any], str, str, str]:
     """Parse frontmatter, title, description, and body from markdown.
 
-    If the file starts with ``---``, the region up to the next ``---`` on its
-    own line is parsed as YAML frontmatter and stripped before ``parse_md()``
-    sees the body.
-
-    In normal mode a malformed or unclosed frontmatter block falls back to
-    treating the whole file as plain markdown. In ``strict`` mode it raises
-    ``ValueError``.
+    Only lines exactly equal to ``---`` delimit frontmatter. In normal mode
+    malformed or unclosed frontmatter falls back to plain Markdown. In
+    ``strict`` mode it raises ``ValueError``. Duplicate keys are reported
+    distinctly in strict mode.
 
     Returns (frontmatter_dict, title, description, body). ``frontmatter_dict``
     is empty when there is no parseable frontmatter.
     """
-    if not text.startswith("---"):
+    bounds = _frontmatter_bounds(text)
+    if bounds is None:
+        if strict and _starts_with_frontmatter(text):
+            raise ValueError("Unclosed frontmatter block")
         return {}, *parse_md(text)
 
-    lines = text.split("\n")
-    for i in range(1, len(lines)):
-        if lines[i].strip() == "---":
-            content = "\n".join(lines[1:i])
-            try:
-                frontmatter = yaml.safe_load(content)
-            except yaml.YAMLError as exc:
-                if strict:
-                    raise ValueError(f"Malformed YAML frontmatter: {exc}") from exc
-                return {}, *parse_md(text)
+    lines, closing = bounds
+    content = "".join(lines[1:closing])
+    try:
+        frontmatter = yaml.load(content, Loader=_OKFLoader)
+    except DuplicateFrontmatterKeyError as exc:
+        if strict:
+            raise ValueError(str(exc)) from exc
+        return {}, *parse_md(text)
+    except yaml.YAMLError as exc:
+        if strict:
+            raise ValueError(f"Malformed YAML frontmatter: {exc}") from exc
+        return {}, *parse_md(text)
 
-            if frontmatter is None:
-                frontmatter = {}
-            elif not isinstance(frontmatter, dict):
-                if strict:
-                    raise ValueError("Frontmatter must be a YAML mapping")
-                return {}, *parse_md(text)
+    if frontmatter is None:
+        frontmatter = {}
+    elif not isinstance(frontmatter, dict):
+        if strict:
+            raise ValueError("Frontmatter must be a YAML mapping")
+        return {}, *parse_md(text)
 
-            body_source = "\n".join(lines[i + 1 :]).lstrip("\n")
-            title, description, body = parse_md(body_source)
-            return frontmatter, title, description, body
-
-    if strict:
-        raise ValueError("Unclosed frontmatter block")
-    return {}, *parse_md(text)
+    body_source = "".join(lines[closing + 1 :]).lstrip("\r\n")
+    title, description, body = parse_md(body_source)
+    return frontmatter, title, description, body
 
 
 def parse_frontmatter(text: str) -> dict[str, Any] | None:
     """Parse YAML frontmatter from an OKF concept file.
 
     Returns dict of key-value pairs, or None if frontmatter is missing
-    or malformed (no opening ---, no closing ---, or invalid YAML).
+    or malformed (no exact delimiters, or invalid YAML). Raises
+    ``DuplicateFrontmatterKeyError`` for duplicate keys.
     """
-    lines = text.split("\n")
-    if not lines or lines[0].strip() != "---":
+    bounds = _frontmatter_bounds(text)
+    if bounds is None:
         return None
 
-    for i in range(1, len(lines)):
-        if lines[i].strip() == "---":
-            content = "\n".join(lines[1:i])
-            try:
-                result = yaml.safe_load(content)
-            except yaml.YAMLError:
-                return None
-            if result is None:
-                return {}
-            if not isinstance(result, dict):
-                return None
-            return result
-
-    return None
+    lines, closing = bounds
+    content = "".join(lines[1:closing])
+    try:
+        result = yaml.load(content, Loader=_OKFLoader)
+    except DuplicateFrontmatterKeyError:
+        raise
+    except yaml.YAMLError:
+        return None
+    if result is None:
+        return {}
+    if not isinstance(result, dict):
+        return None
+    return result
 
 
 def dump_frontmatter(data: dict[str, Any]) -> str:
@@ -247,7 +383,8 @@ def dump_frontmatter(data: dict[str, Any]) -> str:
 
 def _starts_with_frontmatter(text: str) -> bool:
     """Whether the file opens with a ``---`` frontmatter delimiter."""
-    return text.split("\n", 1)[0].strip() == "---"
+    lines = text.splitlines(keepends=True)
+    return bool(lines and _delimiter_line(lines[0]) == "---")
 
 
 # ---------------------------------------------------------------------------
@@ -565,16 +702,24 @@ def _check_root_index_frontmatter(
     warnings: list[str] = []
     for key in _ROOT_INDEX_STRING_KEYS:
         value = fm.get(key)
-        if value is None or value == "":
+        if value is None or value == "" or value == []:
             continue
         if not isinstance(value, str):
             errors.append(f"index.md frontmatter '{key}' must be a string (§8.1)")
     version = fm.get("okf_version")
-    if isinstance(version, str) and version.strip():
-        if not _VERSION_RE.match(version.strip()):
+    if isinstance(version, str) and version != "":
+        if not _VERSION_RE.fullmatch(version):
             errors.append(
                 "index.md 'okf_version' must have the form '<major>.<minor>' (§12)"
             )
+        else:
+            declared = parse_okf_version(version)
+            supported = parse_okf_version(OKF_VERSION)
+            if declared is not None and supported is not None and declared > supported:
+                warnings.append(
+                    f"index.md declares OKF {version}, newer than supported "
+                    f"{OKF_VERSION}; using best-effort consumption (§12)"
+                )
     for key in fm:
         if isinstance(key, str) and (
             key in _ROOT_INDEX_STRING_KEYS or key.startswith("x-")
@@ -677,7 +822,10 @@ def check_file(rel: str, text: str) -> FileCheck:
     block that does not parse as a YAML mapping is still an error.
     """
     name_lower = Path(rel).name.lower()
-    fm = parse_frontmatter(text)
+    try:
+        fm = parse_frontmatter(text)
+    except DuplicateFrontmatterKeyError as exc:
+        return FileCheck(errors=[str(exc)])
     check = FileCheck(frontmatter=fm)
 
     if name_lower == "index.md":
@@ -688,11 +836,20 @@ def check_file(rel: str, text: str) -> FileCheck:
                 check.warnings.extend(index_warnings)
             elif _starts_with_frontmatter(text):
                 check.errors.append("unparseable YAML frontmatter")
+            if fm is not None or not _starts_with_frontmatter(text):
+                check.warnings.extend(_check_index_body(rel, text))
         elif fm is not None or _starts_with_frontmatter(text):
             check.errors.append("index.md must not contain frontmatter (§8)")
+            check.warnings.append("non-root index.md has unexpected frontmatter (§8)")
+            if fm is not None:
+                check.warnings.extend(_check_index_body(rel, text))
+        else:
+            check.warnings.extend(_check_index_body(rel, text))
     elif name_lower == "log.md":
         if fm is not None or _starts_with_frontmatter(text):
             check.errors.append("log.md must not contain frontmatter (§9)")
+        else:
+            check.warnings.extend(_check_log_headings(text))
     elif fm is None:
         if _starts_with_frontmatter(text):
             check.errors.append("unparseable YAML frontmatter")

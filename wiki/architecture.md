@@ -24,8 +24,10 @@ Public functions and return types:
 | `convert_content(content, output_file, type_)`                           | `BundleResult`   | Convert raw markdown string to OKF concept (no `generated` block)                                                                              |
 | `list_concepts(bundle_dir)`                                              | `list[str]`      | Conformance-gated concept ID listing                                                                                                           |
 | `list_entries(bundle_dir)`                                               | `list[dict]`     | Conformance-gated concept metadata (id, type, title, description)                                                                              |
-| `show_concept(bundle_dir, concept_id, *, section)`                       | `ConceptContent` | Conformance-gated concept read; `section` returns one heading's section as `body`                                                              |
-| `search(bundle_dir, query, *, type_, filters, limit)`                    | `list[dict]`     | One-shot `Bundle.search`; best match first                                                                                                     |
+| `list_details(bundle_dir, *, current_only, status, include_frontmatter)` | `list[dict]`     | Concept listing with computed trust, freshness, and lifecycle metadata                                                                         |
+| `show_concept(bundle_dir, concept_id, *, section, now)`                  | `ConceptContent` | Conformance-gated concept read with graph links, computed §5 signals, and attestability for computations                                       |
+| `search(bundle_dir, query, *, type_, filters, limit, current_only, status, now)` | `list[dict]` | One-shot `Bundle.search`; best match first, with computed signals                                                                       |
+| `computation(bundle_dir, concept_id)`                                    | `Computation`    | Locate inline or file-backed computation code; never executes it                                                                              |
 | `write_concept(bundle_dir, concept_id, frontmatter, body)`               | `Path`           | Atomic write of one concept exactly as given (keeps `type`/`generated`); validates first; does not touch `index.md`                            |
 | `validate_concept(frontmatter, body)`                                    | `ValidateResult` | §11 check of one concept, including a YAML round trip of the frontmatter                                                                       |
 | `reindex(bundle_dir)`                                                    | `BundleResult`   | Rebuild `index.md` from disk; stale indexes are emptied, never deleted; `files_written` counts files written, `warnings` names emptied indexes |
@@ -38,8 +40,10 @@ Public functions and return types:
 | `Bundle.open(bundle_dir)`                 | One conformance pass; indexes every concept's frontmatter in memory. Raises `ValueError` if non-conformant.                                                                                                                                                                                                  |
 | `refresh()`                               | Re-reads only files added/removed/changed (stamp = mtime, size, inode); failure leaves the previous state untouched; returns whether anything changed                                                                                                                                                        |
 | `ids()`, `entries()`                      | Same results and order as `list_concepts` / `list_entries`, served from memory                                                                                                                                                                                                                               |
-| `search(query, *, type_, filters, limit)` | Word-substring match over ID + frontmatter strings (nested values included; dates/numbers match as text; provenance/lifecycle keys `generated`, `verified`, `sources`, `usage_window`, `stale_after`, `superseded_by` excluded); ranks by words matched, then field weight (ID/title > tags/description > others); exact whole-value match bonus. `type_` and `filters` compare case-insensitively |
-| `read(concept_id, *, section)`            | Reads the file from disk; accepts link-style IDs (`/a/b.md`); sets normalized `id` and `links` (bundle-local edges as `{target, id, exists, kind}`; path-field edges add `field` and may name a non-markdown asset, deduplicated, reserved/outside targets omitted)                                          |
+| `details(*, now, current_only, status, include_frontmatter)` | Computed §5 metadata for every concept; optional lifecycle filters and complete frontmatter |
+| `search(query, *, type_, filters, limit, current_only, status, now)` | Word-substring match over ID and frontmatter strings; returns computed §5 signals and can filter unknown statuses as non-current |
+| `read(concept_id, *, section, now)`       | Reads the file from disk; returns normalized `id`, graph `links`, and computed §5 signals                                                                                                               |
+| `computation(concept_id)`                 | Returns runtime, normalized parameters, inline/file text and path, executor, attester, warnings, and `attestable`; never executes code |
 | `listdir(directory)`                      | `{path, concepts, directories}` from memory, bundle-relative; dot segments normalized; escapes rejected                                                                                                                                                                                                      |
 | `browse(directory)`                       | The directory's `index.md` when present, else the same listing generated from memory                                                                                                                                                                                                                         |
 | `write(concept_id, frontmatter, body)`    | `write_concept` then `refresh()`                                                                                                                                                                                                                                                                             |
@@ -61,10 +65,12 @@ Internal helpers (not public API): `_iter_links`, `_is_md_target`, `_declared_ve
   frontmatter rendered with `yaml.safe_dump`; `extras` are producer-defined
   keys preserved from input frontmatter.
 - `parse_md(text)` — extracts title/description/body; strict first, lenient fallback.
-- `parse_md_with_frontmatter(text, strict=False)` — parses a leading YAML
-  frontmatter block, then extracts title/description/body from the remaining
-  content; malformed frontmatter either falls back (normal) or raises (`strict`).
-- `parse_frontmatter(text)` — parses YAML frontmatter, returns `None` for invalid.
+- `parse_md_with_frontmatter(text, strict=False)` — parses exact YAML delimiters
+  with YAML 1.2 boolean handling and duplicate-key detection, then extracts
+  title/description/body; malformed frontmatter falls back (normal) or raises
+  (`strict`).
+- `parse_frontmatter(text)` — parses exact YAML frontmatter; duplicate keys
+  raise a dedicated error.
 - `dump_frontmatter(data)` — renders a frontmatter mapping as a `---` block,
   `type`/`title`/`description` first, other keys in the mapping's order.
 - `check_file(rel, text)` — §3.2/§8/§9 rules for one file; returns a
@@ -83,6 +89,8 @@ Internal helpers (not public API): `_iter_links`, `_is_md_target`, `_declared_ve
 - `parse_okf_version(value)` / `allows_root_fallback(version)` — parse the
   root `index.md` version and gate the §12.1 fallback to `0.2` or earlier (or
   no declared version).
+- `parse_timestamp`, `trust_tier`, `freshness`, and `lifecycle` — shared §5
+  provenance, trust, freshness, and lifecycle calculations.
 
 ### Command wrappers (`src/okf/commands/`)
 
@@ -117,9 +125,14 @@ Each file imports from `okf.api` and calls the corresponding function, translati
 
 `_generate_indexes` keeps any existing index file unless `overwrite=True`; `reindex()` is the only caller that opts in. Rewriting from scratch is what makes `reindex()` safe to run after concepts or directories were deleted: indexes that no concept feeds anymore are **emptied** in place (root index keeps its `okf_version` block; subdirectory indexes become empty files), the emptied paths are named in `result.warnings`, and `files_written` counts them. Files are never deleted. `bundle()` uses the non-overwriting path against a fresh staging directory. The run is idempotent: a second `reindex()` against a clean bundle reports no emptied files.
 
-### `okf list` and `okf read` (via `api.list_entries()` / `api.show_concept()`)
+### `okf list` and `okf read` (via `api.list_details()` / `api.show_concept()`)
 
-`okf list` renders the metadata returned by `api.list_entries()` as a Rich table (ID, type, title, description). `okf read` looks up a single concept by ID via `api.show_concept()`.
+`okf list` renders metadata returned by `api.list_details()` as a Rich table
+(ID, type, title, description, status). `--current` filters to stable concepts;
+`--json` emits full frontmatter and computed metadata. `okf read` looks up a
+single concept by ID and prints trust, freshness, lifecycle status, and a
+resolved replacement path when present. Attested Computation concepts also
+show whether their runtime, attester resource, and computation are all present.
 
 Both reading paths open a `Bundle`, which runs conformance first. If the directory is non-conformant, they raise `ValueError`.
 
@@ -127,7 +140,7 @@ Reason: reading APIs should not return misleading data from broken bundles.
 
 ### `okf serve-mcp`
 
-The command opens a `Bundle` once (refusing non-conformant bundles) and hands it to `_create_server`. Every tool (`list_concepts`, `search`, `browse`, `read_concept`) calls `refresh()` first, so files another process added, changed or removed are served on the next call. Tools are annotated `readOnlyHint`. `browse` returns `Bundle.listdir()` — bundle-relative concept IDs and directory paths agents can feed straight back to the tools. `read_concept` accepts `section` and the optional `include_frontmatter` flag (false by default); it returns the normalized `id`, body, and `links` resolved to concept IDs, and includes JSON-safe frontmatter only when requested. Server instructions are a fixed tool guide plus, when present, the bundle's `AGENTS.md` behind a note that maps its "read index.md" advice to `browse`. A bundle that breaks while served makes tool calls fail with a `ToolError` carrying the conformance message rather than serving stale data.
+The command opens a `Bundle` once (refusing non-conformant bundles) and hands it to `_create_server`. Every tool (`list_concepts`, `search`, `browse`, `read_concept`) calls `refresh()` first, so files another process added, changed or removed are served on the next call. Tools are annotated `readOnlyHint`. `browse` returns `Bundle.listdir()` — bundle-relative concept IDs and directory paths agents can feed straight back to the tools. `read_concept` accepts `section` and the optional `include_frontmatter` flag (false by default); it returns the normalized `id`, body, graph `links`, computed trust/freshness/lifecycle signals, and computation attestability when relevant. It includes JSON-safe frontmatter only when requested. Server instructions are a fixed tool guide plus, when present, the bundle's `AGENTS.md` behind a note that maps its "read index.md" advice to `browse`. A bundle that breaks while served makes tool calls fail with a `ToolError` carrying the conformance message rather than serving stale data.
 
 ## Shared invariants
 

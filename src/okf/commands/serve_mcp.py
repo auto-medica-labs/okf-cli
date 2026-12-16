@@ -147,6 +147,8 @@ def _create_server(
         }
         if include_frontmatter:
             result["frontmatter"] = _jsonable(concept.frontmatter)
+        if concept.attestable is not None:
+            result["attestable"] = concept.attestable
         return result
 
     return mcp
@@ -166,6 +168,8 @@ _TOOL_GUIDE = (
     "referenced concept is not in this bundle); `kind` says which. "
     "List, search, and read results include computed trust, freshness, "
     "lifecycle status, and the resolved replacement path when present. "
+    "Attested Computation concepts also report `attestable`; this only means "
+    "the runtime, attester, and computation are present, not that code ran. "
     "An unverified concept is always labeled `unverified`; `current_only` "
     "filters out every status except `stable`. "
     "`list_concepts` returns the whole listing and "

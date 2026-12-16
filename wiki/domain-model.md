@@ -8,7 +8,7 @@ This repository models an **OKF knowledge bundle pipeline**:
 - canonical output domain: OKF concept documents with YAML frontmatter + directory `index.md` files;
 - reader domain: concept ID listing and retrieval from conformant bundles.
 
-Spec anchor: `SPEC/OKF_SPEC_V0_2.md`.
+Spec anchor: `SPEC/OKF_SPEC_V0_3.md`.
 
 ## Key entities
 
@@ -42,7 +42,13 @@ Implementation: `api.list_concepts()`, `api.show_concept()` in `src/okf/api.py`.
 
 - `BundleResult` — `files_written`, `output_dir`, `warnings`, `errors`
 - `ValidateResult` — `total_files`, `errors`, `warnings`, `ok` (property)
-- `ConceptContent` — `frontmatter` (dict), `body`, `raw`, `id` (normalized), `links` (bundle-local concept edges; each has `target`, `id`, `exists`, and `kind`; a path-field edge also carries `field`)
+- `ConceptContent` — `frontmatter` (dict), `body`, `raw`, `id` (normalized),
+  `links` (bundle-local edges), and computed `trust`, `fresh`, `status`, and
+  `superseded_by` signals; Attested Computation concepts also expose
+  `attestable`
+- `Computation` — an Attested Computation contract with `runtime`, normalized
+  `parameters`, located `text`/`path`, `executor`, `attester`, `attestable`,
+  and non-blocking `warnings`; computation code is never executed
 
 ### Reserved filenames
 
@@ -78,8 +84,11 @@ Source: `src/okf/core.py`.
 
 ## Frontmatter merging (bundle input)
 
-`parse_md_with_frontmatter(text, strict=False)` detects a leading `---`/`---`
-block and parses it as YAML before extracting the body via `parse_md()`.
+`parse_md_with_frontmatter(text, strict=False)` detects an exact `---` opening
+line and exact closing line before parsing YAML and extracting the body.
+Frontmatter uses YAML 1.2 boolean spellings, preserves native timestamps, and
+reports duplicate keys distinctly. Normal mode falls back on malformed input;
+strict mode raises.
 
 Conflict resolution when writing the output concept:
 
@@ -207,11 +216,37 @@ Source: `src/okf/api.py` (`_write_concept`, `_generate_indexes`, `bundle`, `rein
 1. non-reserved markdown without frontmatter or without a non-empty string
    `type` is not a concept: it warns and is skipped;
 1. `index.md` and `log.md` structure rules:
-   - non-root `index.md` must not have frontmatter;
+   - non-root `index.md` must not have frontmatter (reported as an error and a
+     warning);
    - root `index.md` may have `okf_version`, `title`, `description`, `license`,
-     and extension keys (invalid value shapes are errors);
-   - `log.md` must not have frontmatter;
+     and extension keys (invalid value shapes are errors; newer versions warn);
+   - index bodies warn on content other than headings/link entries;
+   - `log.md` must not have frontmatter; date-like headings must use
+     `YYYY-MM-DD`;
 1. markdown files must be UTF-8;
 1. dot-paths and symlinks that resolve outside the bundle root are ignored.
 
 Source: `src/okf/core.py`; behavior validated by `tests/test_api.py` (`TestValidate`) and `tests/test_cli.py`.
+
+## Trust and freshness (§5)
+
+`core.parse_timestamp()` accepts RFC 3339 date-times with offsets and
+date-only values (start of day UTC), including YAML-native timestamps.
+`core.trust_tier()` counts only current verification events, and
+`core.freshness()` returns `fresh`, `stale`, `malformed`, or `None` when there
+is no opinion. `core.lifecycle()` defaults missing/empty status to `stable`;
+unknown statuses remain visible and are not treated as stable.
+
+`Bundle.read()` and `Bundle.search()` compute these signals at call time.
+`Bundle.search(current_only=True)` includes only stable concepts. `okf list`
+shows status for all concepts by default; `--current` filters, and `--json`
+includes the full frontmatter and computed signals.
+
+## Attested computations (§10)
+
+`type: Attested Computation` activates non-blocking shape warnings for
+`runtime`, `parameters`, `executor`, and `attester`. `Bundle.computation(id)`
+prefers a local `computation` file path; otherwise it returns the first fenced
+block in the `Computation` section. It refuses paths outside the bundle and
+does not run code. `attestable` is true only when runtime, an attester
+resource, and computation text are present.

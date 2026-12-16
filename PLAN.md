@@ -1,6 +1,6 @@
 # PLAN — Bring okf-cli to OKF v0.3
 
-Status: P0–P2 complete; P3–P4 proposed
+Status: P0–P4 complete
 Spec anchor: `SPEC/OKF_SPEC_V0_3.md`
 Supersedes the v0.2 anchor in `README.md`, `wiki/domain-model.md`, and command help text.
 
@@ -128,7 +128,8 @@ Tests: new `tests/test_core.py` trust/timestamp cases; `tests/test_api.py`; `tes
 **Status: complete.** Attested Computation contracts now produce non-blocking
 validation warnings for malformed fields. `Bundle.computation()` locates
 inline or bundle-local code, refuses paths that escape the root, and reports
-attestability without executing code. Full suite: 314 passed; `ruff check` and
+attestability without executing code. List/read/MCP also surface attestability
+for computation concepts. Full suite: 314 passed; `ruff check` and
 `ruff format --check` clean.
 
 - [x] Recognize `type: Attested Computation`; validate the contract shape: `runtime` (required for this type), `parameters[]` entries require `name` + `type`, `required` defaults false; `executor`/`attester` shapes.
@@ -151,13 +152,19 @@ Tests: new `tests/test_api.py` `TestComputation`; fixture bundle under `tests/` 
 
 ### P4 — Frontmatter precision, versioning, docs
 
-- [ ] Delimiter rules per §4: opening line must be exactly `---` (reject `----`/`---foo`); closing line exactly `---` (stop using `.strip()`), in `parse_frontmatter` and `parse_md_with_frontmatter`.
-- [ ] Duplicate keys: detect and reject in `parse_frontmatter` (consumers MAY reject); add a dedicated error message.
-- [ ] Prefer YAML 1.2 core semantics: guard against `safe_load` turning `yes`/`no`/`on`/`off` into booleans where the spec wants quoted scalars; document the `safe_load` limitation or add a 1.2-core loader. Do not regress timestamp parsing.
-- [ ] Validate `okf_version` shape (quoted string / `x.y`), and warn on versions newer than 0.3 without refusing (§12).
-- [ ] Validate reserved file structure: `log.md` date headings are `YYYY-MM-DD` (§9); `index.md` sections contain only entries/links (warn on unexpected frontmatter in non-root indexes).
-- [ ] Update all version references: `commands/validate.py:11-14`, `api.py:1311/1392`, `README.md:56/131`, `wiki/domain-model.md:11`, `wiki/testing.md`, `AGENTS.md` if needed.
-- [ ] Add `SPEC/OKF_SPEC_V0_3.md` as the canonical link in `README.md`.
+**Status: complete.** Frontmatter parsing now enforces exact delimiters, detects
+duplicate keys, and uses YAML 1.2 boolean spellings while retaining timestamp
+parsing. Newer declared versions are accepted with warnings; reserved index/log
+structure is checked. User-facing docs now anchor to the v0.3 spec. Full suite:
+332 passed; `ruff check` and `ruff format --check` clean.
+
+- [x] Delimiter rules per §4: opening line must be exactly `---` (reject `----`/`---foo`); closing line exactly `---` (stop using `.strip()`), in `parse_frontmatter` and `parse_md_with_frontmatter`.
+- [x] Duplicate keys: detect and reject in `parse_frontmatter` (consumers MAY reject); add a dedicated error message.
+- [x] Prefer YAML 1.2 core semantics: guard against `safe_load` turning `yes`/`no`/`on`/`off` into booleans where the spec wants quoted scalars; document the `safe_load` limitation or add a 1.2-core loader. Do not regress timestamp parsing.
+- [x] Validate `okf_version` shape (quoted string / `x.y`), and warn on versions newer than 0.3 without refusing (§12).
+- [x] Validate reserved file structure: `log.md` date headings are `YYYY-MM-DD` (§9); `index.md` sections contain only entries/links (warn on unexpected frontmatter in non-root indexes).
+- [x] Update all version references: `commands/validate.py:11-14`, `api.py:1311/1392`, `README.md:56/131`, `wiki/domain-model.md:11`, `wiki/testing.md`, `AGENTS.md` if needed.
+- [x] Add `SPEC/OKF_SPEC_V0_3.md` as the canonical link in `README.md`.
 
 Acceptance:
 

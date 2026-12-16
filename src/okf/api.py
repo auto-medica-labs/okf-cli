@@ -19,6 +19,7 @@ from okf.core import (
     OKF_VERSION,
     RESERVED,
     SPEC_RESERVED,
+    DuplicateFrontmatterKeyError,
     allows_root_fallback,
     build_frontmatter,
     check_conformance,
@@ -90,6 +91,7 @@ class ConceptContent:
     fresh: str | None = None
     status: str = "stable"
     superseded_by: str | None = None
+    attestable: bool | None = None
 
 
 @dataclass
@@ -130,7 +132,7 @@ def _declared_version(root: Path) -> tuple[int, int] | None:
         return None
     try:
         frontmatter = parse_frontmatter(index_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError):
+    except (DuplicateFrontmatterKeyError, OSError, UnicodeDecodeError):
         return None
     if frontmatter is None:
         return None
@@ -241,7 +243,7 @@ def _existing_root_frontmatter(root: Path) -> dict[str, Any]:
         return {}
     try:
         fm = parse_frontmatter(index_path.read_text(encoding="utf-8"))
-    except OSError:
+    except (DuplicateFrontmatterKeyError, OSError, UnicodeDecodeError):
         return {}
     return {key: value for key, value in (fm or {}).items() if key != "okf_version"}
 
@@ -864,11 +866,21 @@ def _entry(concept_id: str, frontmatter: dict[str, Any]) -> dict[str, str]:
 
 def _split_frontmatter(raw: str) -> str:
     """Return the markdown after the frontmatter block, or all of it."""
-    if raw.startswith("---"):
-        lines = raw.split("\n")
-        for i in range(1, len(lines)):
-            if lines[i].strip() == "---":
-                return "\n".join(lines[i + 1 :]).lstrip("\n")
+    lines = raw.splitlines(keepends=True)
+    if not lines:
+        return raw
+
+    def delimiter(line: str) -> str:
+        if line.endswith("\r\n"):
+            return line[:-2]
+        if line.endswith(("\r", "\n")):
+            return line[:-1]
+        return line
+
+    if delimiter(lines[0]) == "---":
+        for index in range(1, len(lines)):
+            if delimiter(lines[index]) == "---":
+                return "".join(lines[index + 1 :]).lstrip("\r\n")
     return raw
 
 
@@ -1131,6 +1143,8 @@ class Bundle:
                 ),
             }
         )
+        if fm.get("type") == "Attested Computation":
+            entry["attestable"] = self.read(concept_id).attestable
         return entry
 
     def details(
@@ -1252,6 +1266,7 @@ class Bundle:
         *,
         section: str | None = None,
         now: datetime | None = None,
+        _compute_attestability: bool = True,
     ) -> ConceptContent:
         """Read one concept, or only one of its sections.
 
@@ -1299,7 +1314,7 @@ class Bundle:
             body = part
 
         status, superseded = lifecycle(fm)
-        return ConceptContent(
+        content = ConceptContent(
             frontmatter=fm,
             body=body,
             raw=raw,
@@ -1314,8 +1329,23 @@ class Bundle:
                 else None
             ),
         )
+        if _compute_attestability and fm.get("type") == "Attested Computation":
+            try:
+                content.attestable = self._locate_computation(content).attestable
+            except ValueError:
+                # Keep read/list usable while refusing to access an
+                # out-of-root computation. The explicit computation API
+                # reports the refusal to callers that request its code.
+                content.attestable = False
+        return content
 
     def computation(self, concept_id: str) -> Computation:
+        """Locate an Attested Computation's code without running it."""
+        return self._locate_computation(
+            self.read(concept_id, _compute_attestability=False)
+        )
+
+    def _locate_computation(self, concept: ConceptContent) -> Computation:
         """Locate an Attested Computation's code without running it.
 
         A non-empty ``computation`` path takes precedence over inline code.
@@ -1328,10 +1358,9 @@ class Bundle:
         the bundle invalid. ``attestable`` is true only when a runtime,
         attester resource, and located computation are all present.
         """
-        concept = self.read(concept_id)
         fm = concept.frontmatter
         if fm.get("type") != "Attested Computation":
-            raise ValueError(f"'{concept_id}' is not an Attested Computation")
+            raise ValueError(f"'{concept.id}' is not an Attested Computation")
 
         runtime_value = fm.get("runtime")
         runtime = (

@@ -32,6 +32,8 @@ def cmd_read(
     )
     if result.superseded_by is not None:
         signals += f" | Superseded by: {result.superseded_by}"
+    if result.attestable is not None:
+        signals += f" | Attestable: {'yes' if result.attestable else 'no'}"
     console.print(signals, markup=False, highlight=False)
 
     raw = result.raw

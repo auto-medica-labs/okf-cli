@@ -151,6 +151,25 @@ def test_bundle_dry_run_strict_exits_on_error(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
+def test_validate_help_names_okf_v03():
+    result = runner.invoke(app, ["validate", "--help"])
+
+    assert result.exit_code == 0
+    assert "OKF v0.3 bundle" in result.output
+
+
+def test_validate_reports_malformed_log_date_as_warning(tmp_path: Path):
+    d = tmp_path / "bundle"
+    d.mkdir()
+    _write(d, {"concept.md": "---\ntype: ref\n---\n\nBody."})
+    (d / "log.md").write_text("# Log\n\n## 2026/05/22\n* Changed.")
+
+    result = runner.invoke(app, ["validate", str(d)])
+
+    assert result.exit_code == 0
+    assert "Warning: log.md: log.md date heading" in result.output
+
+
 def test_validate_no_md_shows_error(tmp_path: Path):
     d = tmp_path / "empty"
     d.mkdir()
@@ -332,6 +351,32 @@ def test_list_json_includes_full_and_computed_metadata(tmp_path: Path):
     assert entry["status"] == "stable"
     assert entry["fresh"] in {"fresh", "stale"}
     assert entry["frontmatter"]["tags"] == ["finance"]
+
+
+def test_list_and_read_report_computation_attestability(tmp_path: Path):
+    d = tmp_path / "bundle"
+    d.mkdir()
+    _write(
+        d,
+        {
+            "computations/revenue.md": (
+                "---\ntype: Attested Computation\nruntime: sql\n"
+                "attester: {resource: /check.py}\n---\n\n"
+                "# Computation\n\n```sql\nSELECT 1\n```\n"
+            ),
+        },
+    )
+
+    listed = runner.invoke(app, ["list", str(d)])
+    read = runner.invoke(app, ["read", str(d), "computations/revenue"])
+    as_json = runner.invoke(app, ["list", str(d), "--json"])
+
+    assert listed.exit_code == 0, listed.output
+    assert "Attestable" in listed.output
+    assert "yes" in listed.output
+    assert read.exit_code == 0, read.output
+    assert "Attestable: yes" in " ".join(read.output.split())
+    assert json.loads(as_json.output)[0]["attestable"] is True
 
 
 # ---------------------------------------------------------------------------

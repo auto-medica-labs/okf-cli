@@ -58,9 +58,11 @@ def cmd_list(
         "Title",
         "Description",
         "Status",
+        "Attestable",
         caption="Use the ID column with: okf read <bundle> <id>",
     )
     table.columns[0].no_wrap = True
+    table.columns[-1].no_wrap = True
 
     for entry in entries:
         title = entry["title"] if entry["title"] else Path(entry["id"]).stem
@@ -70,6 +72,13 @@ def cmd_list(
             title,
             entry["description"],
             entry["status"],
+            (
+                "—"
+                if entry.get("attestable") is None
+                else "yes"
+                if entry["attestable"]
+                else "no"
+            ),
         )
 
     console.print(table)
