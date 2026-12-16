@@ -38,15 +38,15 @@ Public functions and return types:
 | `Bundle.open(bundle_dir)`                 | One conformance pass; indexes every concept's frontmatter in memory. Raises `ValueError` if non-conformant.                                                                                                                                                                                                  |
 | `refresh()`                               | Re-reads only files added/removed/changed (stamp = mtime, size, inode); failure leaves the previous state untouched; returns whether anything changed                                                                                                                                                        |
 | `ids()`, `entries()`                      | Same results and order as `list_concepts` / `list_entries`, served from memory                                                                                                                                                                                                                               |
-| `search(query, *, type_, filters, limit)` | Word-substring match over ID + frontmatter strings (nested values included; dates/numbers match as text; `generated`/`verified` excluded); ranks by words matched, then field weight (ID/title > tags/description > others); exact whole-value match bonus. `type_` and `filters` compare case-insensitively |
-| `read(concept_id, *, section)`            | Reads the file from disk; accepts link-style IDs (`/a/b.md`); sets normalized `id` and `links` (bundle-local concept links as `{target, id, exists}`, deduplicated, reserved/outside targets omitted)                                                                                                        |
+| `search(query, *, type_, filters, limit)` | Word-substring match over ID + frontmatter strings (nested values included; dates/numbers match as text; provenance/lifecycle keys `generated`, `verified`, `sources`, `usage_window`, `stale_after`, `superseded_by` excluded); ranks by words matched, then field weight (ID/title > tags/description > others); exact whole-value match bonus. `type_` and `filters` compare case-insensitively |
+| `read(concept_id, *, section)`            | Reads the file from disk; accepts link-style IDs (`/a/b.md`); sets normalized `id` and `links` (bundle-local edges as `{target, id, exists, kind}`; path-field edges add `field` and may name a non-markdown asset, deduplicated, reserved/outside targets omitted)                                          |
 | `listdir(directory)`                      | `{path, concepts, directories}` from memory, bundle-relative; dot segments normalized; escapes rejected                                                                                                                                                                                                      |
 | `browse(directory)`                       | The directory's `index.md` when present, else the same listing generated from memory                                                                                                                                                                                                                         |
 | `write(concept_id, frontmatter, body)`    | `write_concept` then `refresh()`                                                                                                                                                                                                                                                                             |
 
 `list_concepts`, `list_entries`, `show_concept` and `search` are thin wrappers that open a `Bundle` per call.
 
-Internal helpers (not public API): `_iter_links`, `_resolve_md_target`, `_load_okfignore`, `_is_ignored`, `_generate_indexes`, `_index_texts`, `_merge_input_frontmatter`, `_write_concept`, `_concept_file`, `_section_lines`, `_search_document`.
+Internal helpers (not public API): `_iter_links`, `_is_md_target`, `_declared_version`, `_load_okfignore`, `_is_ignored`, `_generate_indexes`, `_index_texts`, `_merge_input_frontmatter`, `_write_concept`, `_concept_file`, `_section_lines`, `_search_document`.
 
 ### `src/okf/core.py` — shared utilities
 
@@ -73,6 +73,16 @@ Internal helpers (not public API): `_iter_links`, `_resolve_md_target`, `_load_o
   `validate_concept` (which keeps the writer-only `type` requirement).
 - `check_conformance(directory)` — validates OKF v0.3 §11, returns
   `(errors, warnings)`.
+- `resolve_uri_ref(current_rel, value)` — the §6 resolver shared by links and
+  path fields; percent-decodes, resolves root- or file-relative, rejects
+  escapes, returns `None` for external values.
+- `resolve_path_field(current_rel, value)` — §6.2 resolver; scope descriptors
+  (values with whitespace) are not paths.
+- `iter_path_fields(frontmatter)` — every §6.2 path field, as
+  `(field name, value)`.
+- `parse_okf_version(value)` / `allows_root_fallback(version)` — parse the
+  root `index.md` version and gate the §12.1 fallback to `0.2` or earlier (or
+  no declared version).
 
 ### Command wrappers (`src/okf/commands/`)
 
@@ -86,7 +96,7 @@ Each file imports from `okf.api` and calls the corresponding function, translati
 1. Walk `*.md`, skipping reserved names and ignored paths.
 1. Parse each markdown file via `parse_md_with_frontmatter` (strict first on the
    frontmatter block, then `parse_md` on the stripped body).
-1. Scan markdown body links via `_iter_links` / `_resolve_md_target` — warns on missing or out-of-bundle targets; `--strict` makes these fatal (even during `--dry-run`).
+1. Scan markdown body links via `_iter_links` / `resolve_uri_ref` — warns on missing or out-of-bundle targets; `--strict` makes these fatal (even during `--dry-run`). A source declares no version, so the §12.1 root fallback may apply.
 1. If `dry_run=True`, skip all writes: no concept files, no `index.md` files, and no `AGENTS.md`. The result still reports planned `files_written` and any warnings/errors.
 1. Merge input frontmatter with bundler-derived fields via `_merge_input_frontmatter`.
 1. Build YAML frontmatter via `build_frontmatter`.

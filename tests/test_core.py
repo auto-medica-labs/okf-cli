@@ -7,11 +7,17 @@ import pytest
 import yaml
 
 from okf.core import (
+    allows_root_fallback,
     build_frontmatter,
     check_conformance,
+    is_outside_bundle,
+    iter_path_fields,
     parse_frontmatter,
     parse_md,
     parse_md_with_frontmatter,
+    parse_okf_version,
+    resolve_path_field,
+    resolve_uri_ref,
     yaml_val,
 )
 
@@ -434,3 +440,118 @@ def test_parse_md_with_frontmatter_non_dict_strict_raises():
 
     with pytest.raises(ValueError, match="YAML mapping"):
         parse_md_with_frontmatter(text, strict=True)
+
+
+# --- resolution (§6) ---
+
+
+def test_resolve_uri_ref_file_relative():
+    assert resolve_uri_ref("a/b.md", "c.md") == "a/c.md"
+    assert resolve_uri_ref("a/b.md", "./c.md") == "a/c.md"
+    assert resolve_uri_ref("a/b.md", "../d/e.md") == "d/e.md"
+
+
+def test_resolve_uri_ref_root_relative():
+    assert resolve_uri_ref("a/b.md", "/tables/x.md") == "tables/x.md"
+
+
+def test_resolve_uri_ref_percent_decodes():
+    assert resolve_uri_ref("a/b.md", "my%20concept.md") == "a/my concept.md"
+    assert resolve_uri_ref("a/b.md", "/sub/my%20concept.md") == "sub/my concept.md"
+
+
+def test_resolve_uri_ref_drops_fragment_and_query():
+    assert resolve_uri_ref("a/b.md", "c.md#section") == "a/c.md"
+    assert resolve_uri_ref("a/b.md", "c.md?raw=1") == "a/c.md"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "   ",
+        "#anchor",
+        "https://example.com/x.md",
+        "mailto:a@b.com",
+        "//example.com/x.md",
+        "<>",
+    ],
+)
+def test_resolve_uri_ref_external_values(value: str):
+    assert resolve_uri_ref("a/b.md", value) is None
+
+
+@pytest.mark.parametrize("value", ["../../escape.md", "/../escape.md"])
+def test_resolve_uri_ref_rejects_escape(value: str):
+    assert resolve_uri_ref("a/b.md", value) is None
+
+
+def test_resolve_uri_ref_is_case_sensitive():
+    assert resolve_uri_ref("a/b.md", "C.md") == "a/C.md"
+
+
+def test_is_outside_bundle_distinguishes_external_from_escape():
+    assert is_outside_bundle("a/b.md", "../../escape.md") is True
+    assert is_outside_bundle("a/b.md", "https://example.com") is False
+    assert is_outside_bundle("a/b.md", "c.md") is False
+
+
+def test_resolve_path_field_resolves_paths():
+    assert resolve_path_field("a/b.md", "/references/x.sql") == "references/x.sql"
+    assert resolve_path_field("a/b.md", "../metrics/y.md") == "metrics/y.md"
+
+
+def test_resolve_path_field_ignores_scope_descriptors():
+    assert resolve_path_field("a/b.md", "all queries in BigQuery project X") is None
+    assert resolve_path_field("a/b.md", "https://example.com/x") is None
+    assert resolve_path_field("a/b.md", "") is None
+
+
+def test_iter_path_fields_covers_every_family():
+    frontmatter = {
+        "resource": "/resources/table.csv",
+        "sources": [
+            {"resource": "https://example.com/a"},
+            {"resource": "all queries in project X"},
+            {"title": "no resource"},
+        ],
+        "computation": "/computations/revenue.md",
+        "executor": {"resource": "/references/run.md"},
+        "attester": {"resource": "/references/check.py"},
+        "superseded_by": "/metrics/new.md",
+    }
+
+    assert list(iter_path_fields(frontmatter)) == [
+        ("resource", "/resources/table.csv"),
+        ("sources[].resource", "https://example.com/a"),
+        ("sources[].resource", "all queries in project X"),
+        ("computation", "/computations/revenue.md"),
+        ("executor.resource", "/references/run.md"),
+        ("attester.resource", "/references/check.py"),
+        ("superseded_by", "/metrics/new.md"),
+    ]
+
+
+def test_iter_path_fields_accepts_a_bare_source_mapping():
+    assert list(iter_path_fields({"sources": {"resource": "a.csv"}})) == [
+        ("sources[].resource", "a.csv")
+    ]
+
+
+# --- version (§12.1) ---
+
+
+def test_parse_okf_version():
+    assert parse_okf_version("0.3") == (0, 3)
+    assert parse_okf_version(" 1.10 ") == (1, 10)
+    assert parse_okf_version("v0.3") is None
+    assert parse_okf_version(0.3) is None
+    assert parse_okf_version(None) is None
+
+
+def test_allows_root_fallback_only_for_02_or_earlier():
+    assert allows_root_fallback(None) is True
+    assert allows_root_fallback((0, 2)) is True
+    assert allows_root_fallback((0, 1)) is True
+    assert allows_root_fallback((0, 3)) is False
+    assert allows_root_fallback((1, 0)) is False

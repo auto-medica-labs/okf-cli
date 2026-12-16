@@ -19,13 +19,19 @@ from okf.core import (
     OKF_VERSION,
     RESERVED,
     SPEC_RESERVED,
+    allows_root_fallback,
     build_frontmatter,
     check_conformance,
     check_file,
     dump_frontmatter,
+    is_outside_bundle,
     iter_concept_candidates,
+    iter_path_fields,
     parse_frontmatter,
     parse_md_with_frontmatter,
+    parse_okf_version,
+    resolve_path_field,
+    resolve_uri_ref,
     yaml_val,
 )
 
@@ -89,39 +95,23 @@ def _iter_links(text: str):
         yield m.group(1).strip()
 
 
-def _resolve_md_target(current_rel: Path, raw_target: str) -> str | None:
-    """Resolve local markdown link target to bundle-relative POSIX path."""
-    if not raw_target:
-        return None
+def _is_md_target(resolved: str) -> bool:
+    """Whether a resolved path names a markdown concept candidate."""
+    return resolved.lower().endswith(".md")
 
-    target = raw_target.strip()
-    if target.startswith("<") and target.endswith(">"):
-        target = target[1:-1].strip()
-    if not target:
-        return None
 
-    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", target):
+def _declared_version(root: Path) -> tuple[int, int] | None:
+    """The ``okf_version`` declared by the bundle-root ``index.md``, if any."""
+    index_path = root / "index.md"
+    if not index_path.is_file():
         return None
-    if target.startswith("#"):
+    try:
+        frontmatter = parse_frontmatter(index_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
         return None
-
-    target = target.split("#", 1)[0].split("?", 1)[0].strip()
-    if not target or target.endswith("/"):
+    if frontmatter is None:
         return None
-    if not target.lower().endswith(".md"):
-        return None
-
-    if target.startswith("/"):
-        resolved = posixpath.normpath(target.lstrip("/"))
-    else:
-        resolved = posixpath.normpath(
-            posixpath.join(current_rel.parent.as_posix(), target)
-        )
-
-    if resolved in {"", "."}:
-        return None
-
-    return resolved
+    return parse_okf_version(frontmatter.get("okf_version"))
 
 
 def _load_okfignore(src: Path) -> set[str]:
@@ -584,19 +574,29 @@ def bundle(
         parsed.append((rel, fm, title, description, body, f.stat().st_mtime))
 
         seen: set[str] = set()
+        rel_posix = rel.as_posix()
         for raw_target in _iter_links(body):
-            resolved = _resolve_md_target(rel, raw_target)
-            if resolved is None:
+            resolved = resolve_uri_ref(rel_posix, raw_target)
+            if resolved is not None and not _is_md_target(resolved):
                 continue
-            if resolved.startswith("../"):
+            if resolved is None:
+                if not is_outside_bundle(rel_posix, raw_target):
+                    continue
                 msg = f"{rel}: link '{raw_target}' points outside bundle"
-            elif resolved not in bundle_targets:
+            else:
+                if resolved not in bundle_targets:
+                    # §12.1: a plain-markdown source declares no okf_version,
+                    # so a path that misses from its own directory may be
+                    # tried from the bundle root.
+                    from_root = resolve_uri_ref("", raw_target)
+                    if from_root is not None and from_root in bundle_targets:
+                        continue
+                if resolved in bundle_targets:
+                    continue
                 msg = (
                     f"{rel}: link '{raw_target}' target "
                     f"'{resolved}' not found in bundle"
                 )
-            else:
-                continue
             if msg not in seen:
                 seen.add(msg)
                 link_issues.append(msg)
@@ -751,8 +751,18 @@ def reindex(bundle_dir: str | Path) -> BundleResult:
 
 # Field relevance for search; unlisted frontmatter keys weigh 1.
 _SEARCH_KEY_WEIGHTS = {"title": 3, "tags": 2, "description": 2}
-# Keys treated as provenance, not content; never matched by search.
-_PROVENANCE_KEYS = frozenset({"generated", "verified"})
+# Keys treated as provenance or lifecycle, not content; never matched by
+# search. ``status`` and ``tags`` intentionally stay searchable.
+_PROVENANCE_KEYS = frozenset(
+    {
+        "generated",
+        "verified",
+        "sources",
+        "usage_window",
+        "stale_after",
+        "superseded_by",
+    }
+)
 _CONCEPT_ID_WEIGHT = 3
 _WHOLE_VALUE_BONUS = 5
 _ATX_PREFIX_RE = re.compile(r"^(#{1,6})[ \t]+(.*)$")
@@ -929,6 +939,7 @@ class Bundle:
     def __init__(self, root: Path) -> None:
         self.path = root
         self._records: dict[str, _ConceptRecord] = {}
+        self._root_fallback = True
 
     @classmethod
     def open(cls, bundle_dir: str | Path) -> Bundle:
@@ -954,6 +965,7 @@ class Bundle:
         """
         found: dict[str, _ConceptRecord] = {}
         scan_errors: list[str] = []
+        root_fallback = allows_root_fallback(_declared_version(self.path))
         try:
             candidates = list(iter_concept_candidates(self.path))
         except OSError as exc:
@@ -983,10 +995,13 @@ class Bundle:
         if errors:
             raise ValueError("not an OKF-conformant bundle:\n" + "\n".join(errors))
 
-        changed = set(found) != set(self._records) or any(
-            found[rel] is not self._records[rel] for rel in found
+        changed = (
+            set(found) != set(self._records)
+            or any(found[rel] is not self._records[rel] for rel in found)
+            or root_fallback != self._root_fallback
         )
         self._records = found
+        self._root_fallback = root_fallback
         return changed
 
     @staticmethod
@@ -1161,33 +1176,94 @@ class Bundle:
             body=body,
             raw=raw,
             id=rel[:-3],
-            links=self._concept_links(rel, body),
+            links=self._concept_links(rel, body, fm),
         )
 
-    def _concept_links(self, rel: str, body: str) -> list[dict[str, Any]]:
-        """Bundle-local concept links in the body of the concept file ``rel``."""
+    def _exists_in_bundle(self, resolved: str) -> bool:
+        """Whether a resolved bundle-relative path names a file in the bundle."""
+        if any(part.startswith(".") for part in PurePosixPath(resolved).parts):
+            return False
+        path = self.path / resolved
+        try:
+            path.resolve().relative_to(self.path.resolve())
+        except (OSError, ValueError):
+            return False
+        return _path_exists(path)
+
+    def _resolve_ref(self, rel: str, value: str, *, path_field: bool) -> str | None:
+        """Resolve one link or path field, applying §12.1 when allowed."""
+        resolve = resolve_path_field if path_field else resolve_uri_ref
+        resolved = resolve(rel, value)
+        if not self._root_fallback:
+            return resolved
+        if value.strip().startswith("/"):
+            return resolved
+        if resolved is not None and self._exists_in_bundle(resolved):
+            return resolved
+        from_root = resolve("", value)
+        if from_root is not None and (
+            resolved is None or self._exists_in_bundle(from_root)
+        ):
+            return from_root
+        return resolved
+
+    def _concept_links(
+        self, rel: str, body: str, frontmatter: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Bundle-local edges in one concept (§6.4).
+
+        Body links keep ``{target, id, exists, kind}``. Each §6.2 path field
+        adds an edge with ``kind`` ``"path_field"`` and the source ``field``.
+        A markdown target gets a concept ``id`` and ``exists`` reports
+        whether the bundle has a concept there; another asset keeps its
+        resolved path as ``id`` and ``exists`` reports whether the file is
+        in the bundle. Values outside the bundle and reserved files are
+        omitted; a missing target is never an error.
+        """
         links: list[dict[str, Any]] = []
         seen: set[str] = set()
+
+        def add(target: str, resolved: str, kind: str, field: str | None) -> None:
+            name_lower = PurePosixPath(resolved).name.lower()
+            if name_lower in SPEC_RESERVED:
+                return
+            if _is_md_target(resolved):
+                record = self._records.get(resolved)
+                identifier = resolved[:-3]
+                exists = record is not None and record.concept_id is not None
+            else:
+                identifier = resolved
+                exists = self._exists_in_bundle(resolved)
+            edge: dict[str, Any] = {
+                "target": target,
+                "id": identifier,
+                "exists": exists,
+                "kind": kind,
+            }
+            if field is not None:
+                edge["field"] = field
+            links.append(edge)
+
         for target in _iter_links(body):
-            resolved = _resolve_md_target(Path(rel), target)
-            if resolved is None:
-                continue
-            if resolved == ".." or resolved.startswith("../"):
+            resolved = self._resolve_ref(rel, target, path_field=False)
+            if resolved is None or not _is_md_target(resolved):
                 continue
             if resolved in seen:
                 continue
             seen.add(resolved)
-            name_lower = PurePosixPath(resolved).name.lower()
-            if name_lower in SPEC_RESERVED:
+            add(target, resolved, "link", None)
+
+        seen_fields: set[tuple[str, str]] = set()
+        for field_name, value in iter_path_fields(frontmatter):
+            resolved = self._resolve_ref(rel, value, path_field=True)
+            if resolved is None:
                 continue
-            record = self._records.get(resolved)
-            links.append(
-                {
-                    "target": target,
-                    "id": resolved[:-3],
-                    "exists": record is not None and record.concept_id is not None,
-                }
-            )
+            key = (field_name, resolved)
+            if key in seen_fields:
+                continue
+            seen_fields.add(key)
+            add(value, resolved, "path_field", field_name)
+
         return links
 
     def _directory_rel(self, directory: str) -> str:

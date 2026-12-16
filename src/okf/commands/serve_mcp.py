@@ -112,12 +112,15 @@ def _create_server(
         Set `section` to a heading (e.g. "Schema") to get only that section;
         heading matching is case-insensitive. Set `include_frontmatter` to true
         to include the concept's YAML frontmatter (false by default). `body`
-        holds the concept content. `links` lists the concepts
-        the returned body links to: `target` as written in the body, `id`
-        to pass to `read_concept`, and `exists` false when that concept is
-        not in the bundle. Only bundle-local links are reported; external
-        URLs, anchors and reserved files are omitted. With `section` set,
-        `links` covers only the returned section.
+        holds the concept content. `links` lists the bundle-local concept
+        edges: `target` as written, `id` to pass to `read_concept`, and
+        `exists` false when that concept is not in the bundle. `kind` is
+        "link" for a body link or "path_field" for a §6.2 path field, whose
+        name is in `field`; a path field may name a non-markdown asset, whose
+        resolved path is the `id`. Only bundle-local edges are reported;
+        external URLs, anchors and reserved files are omitted. With
+        `section` set, body links cover only the returned section; path
+        fields come from the whole frontmatter.
         """
         loaded.refresh()
         concept = loaded.read(concept_id, section=section)
@@ -141,10 +144,11 @@ _TOOL_GUIDE = (
     "find concepts by words, IDs, tags or other frontmatter values; `browse` "
     'to walk the directory tree from the root (""); `read_concept` to read '
     "one concept, optionally only the section you need or its frontmatter "
-    "with `include_frontmatter=true` (false by default). Body links are "
-    "relative markdown paths; `read_concept` reports them with the concept "
-    "`id` to follow and an `exists` flag (false means the referenced concept "
-    "is not in this bundle). `list_concepts` returns the whole listing and "
+    "with `include_frontmatter=true` (false by default). Body links and "
+    "path fields (such as `resource` or `superseded_by`) are reported with "
+    "the concept `id` to follow and an `exists` flag (false means the "
+    "referenced concept is not in this bundle); `kind` says which. "
+    "`list_concepts` returns the whole listing and "
     "is best kept for small bundles — prefer `search` or `browse`. "
     "Tools re-read the bundle on every call, so files changed on disk are "
     "picked up; a bundle can be regenerated while it is served."

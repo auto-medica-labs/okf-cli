@@ -1,11 +1,13 @@
 """Shared OKF parsing and formatting utilities."""
 
 import json
+import posixpath
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import yaml
 from rich.console import Console
@@ -245,6 +247,152 @@ def dump_frontmatter(data: dict[str, Any]) -> str:
 def _starts_with_frontmatter(text: str) -> bool:
     """Whether the file opens with a ``---`` frontmatter delimiter."""
     return text.split("\n", 1)[0].strip() == "---"
+
+
+# ---------------------------------------------------------------------------
+# Link and path-field resolution (§6)
+# ---------------------------------------------------------------------------
+
+_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+def _strip_angle(value: str) -> str:
+    """Remove Markdown angle brackets around a link target."""
+    if value.startswith("<") and value.endswith(">"):
+        return value[1:-1].strip()
+    return value
+
+
+def _normalized_ref(current_rel: str, value: str) -> str | None:
+    """Resolve a URI reference to a normalized bundle-relative path.
+
+    Returns ``None`` for values that are not in-bundle references (empty,
+    fragment-only, URI scheme, protocol-relative). The result may still
+    escape the bundle root; callers decide whether that is external.
+    """
+    if not isinstance(value, str):
+        return None
+    target = _strip_angle(value.strip())
+    if not target or target.startswith("#") or target.startswith("//"):
+        return None
+    if _SCHEME_RE.match(target):
+        return None
+
+    path = target.split("#", 1)[0].split("?", 1)[0]
+    path = unquote(path)
+    if not path:
+        return None
+    if path.startswith("/"):
+        return posixpath.normpath(path.lstrip("/"))
+    joined = posixpath.join(posixpath.dirname(current_rel), path)
+    return posixpath.normpath(joined)
+
+
+def _escapes_root(resolved: str) -> bool:
+    """Whether a normalized bundle-relative path leaves the bundle root."""
+    return (
+        posixpath.isabs(resolved)
+        or resolved in {"", ".", ".."}
+        or resolved.startswith("../")
+    )
+
+
+def resolve_uri_ref(current_rel: str, value: str) -> str | None:
+    """Resolve a §6 link target or path field to a bundle-relative path.
+
+    ``current_rel`` is the bundle-relative POSIX path of the file that
+    contains the reference (for example ``metrics/income.md``). Values are
+    percent-decoded before path resolution; a leading ``/`` resolves from
+    the bundle root and any other value from the file's directory. Paths
+    are case-sensitive.
+
+    Returns ``None`` for external values (URI scheme, protocol-relative,
+    fragment-only, empty), and for values that escape the bundle root.
+    """
+    resolved = _normalized_ref(current_rel, value)
+    if resolved is None or _escapes_root(resolved):
+        return None
+    return resolved
+
+
+def is_outside_bundle(current_rel: str, value: str) -> bool:
+    """Whether a local URI reference resolves to a path outside the root."""
+    resolved = _normalized_ref(current_rel, value)
+    return resolved is not None and _escapes_root(resolved)
+
+
+def resolve_path_field(current_rel: str, value: str) -> str | None:
+    """Resolve a §6.2 path field to a bundle-relative path.
+
+    A ``sources[].resource`` may be a scope descriptor (prose) rather than
+    a path (§5.1). Such values are not URI references: they contain
+    whitespace. They resolve to ``None`` and are not an error.
+    """
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw or any(char.isspace() for char in raw):
+        return None
+    return resolve_uri_ref(current_rel, raw)
+
+
+def _path_field_value(value: Any) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def iter_path_fields(
+    frontmatter: dict[str, Any],
+) -> Iterator[tuple[str, str]]:
+    """Yield ``(field name, value)`` for every §6.2 path field.
+
+    The field name is written as the spec names it, for example
+    ``sources[].resource`` or ``attester.resource``. A bare mapping where a
+    list is expected is treated as a one-item list (§11.2).
+    """
+    resource = _path_field_value(frontmatter.get("resource"))
+    if resource is not None:
+        yield "resource", resource
+
+    sources = frontmatter.get("sources")
+    if sources is not None and not isinstance(sources, list):
+        sources = [sources]
+    for entry in sources or []:
+        if not isinstance(entry, dict):
+            continue
+        value = _path_field_value(entry.get("resource"))
+        if value is not None:
+            yield "sources[].resource", value
+
+    computation = _path_field_value(frontmatter.get("computation"))
+    if computation is not None:
+        yield "computation", computation
+
+    for key in ("executor", "attester"):
+        mapping = frontmatter.get(key)
+        if not isinstance(mapping, dict):
+            continue
+        value = _path_field_value(mapping.get("resource"))
+        if value is not None:
+            yield f"{key}.resource", value
+
+    superseded = _path_field_value(frontmatter.get("superseded_by"))
+    if superseded is not None:
+        yield "superseded_by", superseded
+
+
+def parse_okf_version(value: Any) -> tuple[int, int] | None:
+    """Parse an ``okf_version`` value, or return ``None`` when malformed."""
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"(\d+)\.(\d+)", value.strip())
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def allows_root_fallback(version: tuple[int, int] | None) -> bool:
+    """Whether the §12.1 root fallback applies to a declared version."""
+    return version is None or version <= (0, 2)
 
 
 def _check_root_index_frontmatter(

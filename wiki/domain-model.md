@@ -42,7 +42,7 @@ Implementation: `api.list_concepts()`, `api.show_concept()` in `src/okf/api.py`.
 
 - `BundleResult` — `files_written`, `output_dir`, `warnings`, `errors`
 - `ValidateResult` — `total_files`, `errors`, `warnings`, `ok` (property)
-- `ConceptContent` — `frontmatter` (dict), `body`, `raw`, `id` (normalized), `links` (`{target, id, exists}` per bundle-local concept link in `body`)
+- `ConceptContent` — `frontmatter` (dict), `body`, `raw`, `id` (normalized), `links` (bundle-local concept edges; each has `target`, `id`, `exists`, and `kind`; a path-field edge also carries `field`)
 
 ### Reserved filenames
 
@@ -103,18 +103,51 @@ Malformed frontmatter:
 Source: `src/okf/core.py::parse_md_with_frontmatter`,
 `src/okf/api.py::_merge_input_frontmatter`.
 
-## Link checking (bundle-only)
+## Link and path-field resolution (§6)
 
-`bundle` scans markdown body links for local `.md` targets before writing output.
+`core.resolve_uri_ref(current_rel, value)` is the one resolver for a link
+target or a path field. It percent-decodes the value, treats a leading `/` as
+bundle-root-relative and anything else as file-relative, keeps comparisons
+case-sensitive, and returns `None` for values that escape the bundle root or
+are external (URI scheme, protocol-relative, fragment-only, empty).
+
+`core.resolve_path_field(current_rel, value)` adds the §6.2 rule: a value with
+whitespace is a scope descriptor (for example `all queries in project X`), not
+a path, and resolves to `None` without being an error.
+
+`core.iter_path_fields(frontmatter)` yields every §6.2 field: `resource`,
+`sources[].resource`, `computation`, `executor.resource`,
+`attester.resource`, and `superseded_by`. A bare mapping where a list is
+expected counts as a one-item list.
+
+`bundle` scans markdown body links for local `.md` targets before writing
+output:
 
 - `_iter_links(text)` extracts `[text](target)` via regex.
-- `_resolve_md_target(current_rel, raw_target)` resolves to a bundle-relative POSIX path.
-- Ignored: external URLs (`https:`, `mailto:`), fragment-only links (`#section`), directory links, non-`.md` targets.
+- `resolve_uri_ref` resolves targets; non-`.md` targets are ignored.
+- Ignored: external URLs, fragment-only links, directory links.
 - Default mode: warnings for missing targets or targets resolving outside bundle.
 - `--strict`: turns warnings into fatal exit and skips `AGENTS.md` generation.
+- A source with no declared version may resolve a relative path from the
+  bundle root when it misses from its own directory (§12.1).
 - Generated `index.md` files count as valid link targets.
 
-Source: `src/okf/api.py` (`_iter_links`, `_resolve_md_target`).
+Source: `src/okf/core.py` (`resolve_uri_ref`, `resolve_path_field`,
+`iter_path_fields`) and `src/okf/api.py` (`_iter_links`).
+
+## Bundle graph (§6.4)
+
+`Bundle.read()` returns both kinds of edge in `ConceptContent.links`:
+
+- a body link to a bundle concept, tagged `kind: "link"`;
+- a §6.2 path field that names a markdown concept, tagged
+  `kind: "path_field"` with the source key in `field`.
+
+Both carry the target as written, an `id`, and `exists` (false for a target
+that is not in the bundle; a broken edge is never an error). For a markdown
+target the `id` is the concept ID to follow; a path field may name another
+asset, whose resolved path is the `id` and whose `exists` reports whether the
+file is in the bundle. Reserved files and out-of-root values are omitted.
 
 ## `.okfignore` model (bundle-only)
 

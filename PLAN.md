@@ -1,6 +1,6 @@
 # PLAN — Bring okf-cli to OKF v0.3
 
-Status: P0 complete; P1–P4 proposed
+Status: P0–P1 complete; P2 next; P3–P4 proposed
 Spec anchor: `SPEC/OKF_SPEC_V0_3.md`
 Supersedes the v0.2 anchor in `README.md`, `wiki/domain-model.md`, and command help text.
 
@@ -67,15 +67,22 @@ Tests: `tests/test_core.py` (`check_conformance` cases), `tests/test_api.py` (`T
 
 ### P1 — Resolution and the bundle graph
 
-- [ ] Rewrite `_resolve_md_target` into `core.resolve_uri_ref(current_rel, value)`:
+**Status: complete.** `core.resolve_uri_ref`/`resolve_path_field` share one
+percent-decoding resolver; `ConceptContent.links` carries body links
+(`kind: "link"`) and path-field edges (`kind: "path_field"` with `field`,
+including non-markdown assets); search skips provenance/lifecycle keys; the
+§12.1 root fallback is gated on the declared version. Full suite: 282 passed;
+`ruff check` and `ruff format --check` clean.
+
+- [x] Rewrite `_resolve_md_target` into `core.resolve_uri_ref(current_rel, value)`:
   - percent-decode (`urllib.parse.unquote`) before path resolution;
   - return `None` for schemes/fragments; classify root-relative (`/…`) vs file-relative;
   - reject results escaping the bundle root;
   - keep case-sensitive comparison.
-- [ ] Add `core.resolve_path_field(current_rel, value)` for §6.2 fields: `resource`, `sources[].resource`, `computation`, `executor.resource`, `attester.resource`, `superseded_by`. Scope descriptors (non-path strings) stay unresolvable and are not errors.
-- [ ] Build the §6.4 graph: `ConceptContent.links` gains path-field edges, each tagged `kind: "link" | "path_field"`, with the source field name. Keep the existing `{target, id, exists}` shape for body links (backward compatible).
-- [ ] Exclude provenance-shaped keys from search: extend `_PROVENANCE_KEYS` (`api.py:701`) with `sources`, `usage_window`, `stale_after`, `superseded_by`. Keep `status`/`tags` searchable.
-- [ ] Apply the §12.1 ≤0.2 fallback only when the bundle declares `okf_version` ≤ `0.2` or none: retry a non-`/` path from the bundle root. Detect the version from the root `index.md`.
+- [x] Add `core.resolve_path_field(current_rel, value)` for §6.2 fields: `resource`, `sources[].resource`, `computation`, `executor.resource`, `attester.resource`, `superseded_by`. Scope descriptors (non-path strings) stay unresolvable and are not errors.
+- [x] Build the §6.4 graph: `ConceptContent.links` gains path-field edges, each tagged `kind: "link" | "path_field"`, with the source field name. Keep the existing `{target, id, exists}` shape for body links (backward compatible).
+- [x] Exclude provenance-shaped keys from search: extend `_PROVENANCE_KEYS` (`api.py:701`) with `sources`, `usage_window`, `stale_after`, `superseded_by`. Keep `status`/`tags` searchable.
+- [x] Apply the §12.1 ≤0.2 fallback only when the bundle declares `okf_version` ≤ `0.2` or none: retry a non-`/` path from the bundle root. Detect the version from the root `index.md`.
 
 Acceptance:
 

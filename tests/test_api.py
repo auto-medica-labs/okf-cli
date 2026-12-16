@@ -1832,7 +1832,8 @@ _SAMPLE_FILES = {
     "features/export/declaration-entry.md": (
         "---\ntype: Feature\ntitle: Export declaration entry\n"
         "description: Create an export declaration.\n"
-        "tags: [export, declaration]\nstale_after: 2026-12-31\n"
+        "tags: [export, declaration]\neffective: 2026-06-01\n"
+        "stale_after: 2026-12-31\n"
         "---\n\nBody.\n"
     ),
 }
@@ -1936,14 +1937,42 @@ class TestSearch:
     def test_matches_date_and_number_scalars(self, tmp_path: Path):
         bundle = Bundle.open(_sample(tmp_path))
 
-        assert [e["id"] for e in bundle.search("2026-12-31")] == [
+        assert [e["id"] for e in bundle.search("2026-06-01")] == [
             "features/export/declaration-entry"
         ]
+        # ``stale_after`` is provenance, not content.
+        assert bundle.search("2026-12-31") == []
 
     def test_ignores_generated_provenance(self, tmp_path: Path):
         bundle = Bundle.open(_sample(tmp_path))
 
         assert bundle.search("kb-gen") == []
+
+    def test_ignores_provenance_and_lifecycle_keys(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "a/x.md": (
+                    "---\ntype: T\ntitle: X\n"
+                    "sources:\n  - resource: https://example.com/secret-source\n"
+                    "usage_window: {from: '2026-01-01', to: '2026-02-01'}\n"
+                    "stale_after: '2026-12-31'\n"
+                    "superseded_by: /a/other.md\n"
+                    "status: deprecated\n"
+                    "tags: [visible-tag]\n"
+                    "---\n\nBody.\n"
+                ),
+            },
+        )
+        bundle = Bundle.open(d)
+
+        assert bundle.search("secret-source") == []
+        assert bundle.search("2026-01-01") == []
+        assert bundle.search("2026-12-31") == []
+        assert bundle.search("other") == []
+        assert [e["id"] for e in bundle.search("visible-tag")] == ["a/x"]
+        assert [e["id"] for e in bundle.search("deprecated")] == ["a/x"]
 
     def test_type_is_case_insensitive(self, tmp_path: Path):
         bundle = Bundle.open(_sample(tmp_path))
@@ -2046,9 +2075,9 @@ class TestReadLinks:
         # "gone.md" resolves to the same target as "/a/gone.md"; the second
         # occurrence is dropped.
         assert bundle.read("a/x").links == [
-            {"target": "y.md", "id": "a/y", "exists": True},
-            {"target": "../b/z.md", "id": "b/z", "exists": True},
-            {"target": "/a/gone.md", "id": "a/gone", "exists": False},
+            {"target": "y.md", "id": "a/y", "exists": True, "kind": "link"},
+            {"target": "../b/z.md", "id": "b/z", "exists": True, "kind": "link"},
+            {"target": "/a/gone.md", "id": "a/gone", "exists": False, "kind": "link"},
         ]
 
     def test_reserved_and_outside_targets_are_omitted(self, tmp_path: Path):
@@ -2078,7 +2107,184 @@ class TestReadLinks:
         bundle = Bundle.open(d)
 
         assert bundle.read("a/x", section="Rules").links == [
-            {"target": "z.md", "id": "a/z", "exists": True}
+            {"target": "z.md", "id": "a/z", "exists": True, "kind": "link"}
+        ]
+
+    def test_percent_encoded_link_resolves(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "a/x.md": "---\ntype: T\ntitle: X\n---\n\n[space](my%20concept.md)\n",
+                "a/my concept.md": "---\ntype: T\ntitle: Y\n---\n\nBody.\n",
+            },
+        )
+        bundle = Bundle.open(d)
+
+        assert bundle.read("a/x").links == [
+            {
+                "target": "my%20concept.md",
+                "id": "a/my concept",
+                "exists": True,
+                "kind": "link",
+            }
+        ]
+
+    def test_path_fields_add_graph_edges(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "a/x.md": (
+                    "---\ntype: T\ntitle: X\n"
+                    "resource: /resources/table.md\n"
+                    "computation: ../computations/revenue.md\n"
+                    "executor:\n  resource: /references/run.md\n"
+                    "attester:\n  resource: /references/check.py\n"
+                    "superseded_by: /metrics/new.md\n"
+                    "sources:\n"
+                    "  - resource: https://example.com/source\n"
+                    "  - resource: /metrics/derived.md\n"
+                    "  - resource: all queries in project X\n"
+                    "---\n\nBody.\n"
+                ),
+                "resources/table.md": "---\ntype: T\n---\n",
+                "computations/revenue.md": "---\ntype: T\n---\n",
+                "references/run.md": "---\ntype: T\n---\n",
+                "references/check.py": "print('ok')\n",
+                "metrics/new.md": "---\ntype: T\n---\n",
+                "metrics/derived.md": "---\ntype: T\n---\n",
+            },
+        )
+        bundle = Bundle.open(d)
+        links = bundle.read("a/x").links
+
+        assert links == [
+            {
+                "target": "/resources/table.md",
+                "id": "resources/table",
+                "exists": True,
+                "kind": "path_field",
+                "field": "resource",
+            },
+            {
+                "target": "/metrics/derived.md",
+                "id": "metrics/derived",
+                "exists": True,
+                "kind": "path_field",
+                "field": "sources[].resource",
+            },
+            {
+                "target": "../computations/revenue.md",
+                "id": "computations/revenue",
+                "exists": True,
+                "kind": "path_field",
+                "field": "computation",
+            },
+            {
+                "target": "/references/run.md",
+                "id": "references/run",
+                "exists": True,
+                "kind": "path_field",
+                "field": "executor.resource",
+            },
+            {
+                "target": "/references/check.py",
+                "id": "references/check.py",
+                "exists": True,
+                "kind": "path_field",
+                "field": "attester.resource",
+            },
+            {
+                "target": "/metrics/new.md",
+                "id": "metrics/new",
+                "exists": True,
+                "kind": "path_field",
+                "field": "superseded_by",
+            },
+        ]
+
+    def test_path_field_asset_resolves_and_appears(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "a/x.md": "---\ntype: T\nresource: /references/x.sql\n---\n\nBody.\n",
+                "references/x.sql": "SELECT 1;\n",
+            },
+        )
+        bundle = Bundle.open(d)
+
+        assert bundle.read("a/x").links == [
+            {
+                "target": "/references/x.sql",
+                "id": "references/x.sql",
+                "exists": True,
+                "kind": "path_field",
+                "field": "resource",
+            }
+        ]
+
+    def test_missing_path_field_target_is_not_an_error(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "a/x.md": "---\ntype: T\n"
+                "sources:\n  - resource: /missing/source.md\n---\n\nBody.\n",
+            },
+        )
+        bundle = Bundle.open(d)
+
+        assert bundle.read("a/x").links == [
+            {
+                "target": "/missing/source.md",
+                "id": "missing/source",
+                "exists": False,
+                "kind": "path_field",
+                "field": "sources[].resource",
+            }
+        ]
+
+    def test_root_fallback_applies_without_a_declared_version(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "a/b.md": "---\ntype: T\n---\n\n[x](tables/x.md)\n",
+                "tables/x.md": "---\ntype: T\n---\n\nBody.\n",
+            },
+        )
+        bundle = Bundle.open(d)
+
+        assert bundle.read("a/b").links == [
+            {
+                "target": "tables/x.md",
+                "id": "tables/x",
+                "exists": True,
+                "kind": "link",
+            }
+        ]
+
+    def test_root_fallback_does_not_apply_to_v03_bundles(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "index.md": '---\nokf_version: "0.3"\n---\n\n# Contents\n',
+                "a/b.md": "---\ntype: T\n---\n\n[x](tables/x.md)\n",
+                "tables/x.md": "---\ntype: T\n---\n\nBody.\n",
+            },
+        )
+        bundle = Bundle.open(d)
+
+        assert bundle.read("a/b").links == [
+            {
+                "target": "tables/x.md",
+                "id": "a/tables/x",
+                "exists": False,
+                "kind": "link",
+            }
         ]
 
 
