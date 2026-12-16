@@ -21,7 +21,7 @@ def _write_bundle(bundle_dir: Path, *, conformant: bool = True) -> None:
         "---\ntype: tables\ntitle: Orders\ndescription: Order records.\n---\n\n"
         "Details about orders.\n"
         if conformant
-        else "Not an OKF concept.\n"
+        else "---\ntype: [unclosed\n---\n\nNot an OKF concept.\n"
     )
     concept.write_text(content, encoding="utf-8")
 
@@ -299,7 +299,9 @@ def test_mcp_tools_fail_cleanly_on_nonconformant_change(tmp_path: Path):
     _write_kb(bundle_dir)
     server = _create_server(bundle_dir)
     # Break the bundle after the server started.
-    (bundle_dir / "tables" / "orders.md").write_text("no frontmatter\n")
+    (bundle_dir / "tables" / "orders.md").write_text(
+        "---\ntype: [unclosed\n---\n\nBroken.\n"
+    )
 
     async def call_tools():
         async with Client(server) as client:

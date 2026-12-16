@@ -16,7 +16,8 @@ Spec anchor: `SPEC/OKF_SPEC_V0_2.md`.
 
 Markdown file with YAML frontmatter at top:
 
-- required for non-reserved files: `type` (non-empty string)
+- concept definition: `.md`, not reserved, and frontmatter has a non-empty
+  string `type`; files without it are skipped and only warn
 - optional but common: `title`, `description`, `generated`, plus arbitrary producer-defined keys
 
 The bundler can also start from plain markdown that already contains a YAML
@@ -45,12 +46,13 @@ Implementation: `api.list_concepts()`, `api.show_concept()` in `src/okf/api.py`.
 
 ### Reserved filenames
 
-Two rule sets:
-
-- Bundling input skip set: `index.md`, `log.md`, `README.md` (`RESERVED`)
-- Spec reserved set: `index.md`, `log.md`, `agents.md` (`SPEC_RESERVED`)
-
-Why dual sets: raw input dirs often include README-like repo artifacts; spec-level bundle reading should only reserve spec names plus `agents.md` (generated at bundle root, never a concept).
+- Reserved at every level: `index.md`, `log.md` (`RESERVED` and
+  `SPEC_RESERVED`).
+- `README.md`, `AGENTS.md`, `CONTRIBUTING.md`, and `SKILL.md` are ordinary
+  files. They are non-concepts unless they declare a non-empty `type`.
+- A non-concept `.md` file produces a warning; it never makes the bundle
+  non-conformant. The bundler turns ordinary plain-markdown inputs into
+  concepts by adding a `type`, including a source `README.md` or `AGENTS.md`.
 
 Implementation: `src/okf/core.py` + command logic.
 
@@ -168,13 +170,15 @@ Source: `src/okf/api.py` (`_write_concept`, `_generate_indexes`, `bundle`, `rein
 
 `check_conformance` enforces bundle constraints:
 
-1. non-reserved markdown must have parseable YAML frontmatter;
-1. non-reserved markdown must include non-empty string `type`;
-1. `agents.md` is skipped entirely (no frontmatter/validation);
+1. each frontmatter block must parse as a YAML mapping (unparseable is an error);
+1. non-reserved markdown without frontmatter or without a non-empty string
+   `type` is not a concept: it warns and is skipped;
 1. `index.md` and `log.md` structure rules:
    - non-root `index.md` must not have frontmatter;
-   - root `index.md` may have frontmatter only containing `okf_version`;
+   - root `index.md` may have `okf_version`, `title`, `description`, `license`,
+     and extension keys (invalid value shapes are errors);
    - `log.md` must not have frontmatter;
-1. markdown files must be UTF-8.
+1. markdown files must be UTF-8;
+1. dot-paths and symlinks that resolve outside the bundle root are ignored.
 
 Source: `src/okf/core.py`; behavior validated by `tests/test_api.py` (`TestValidate`) and `tests/test_cli.py`.

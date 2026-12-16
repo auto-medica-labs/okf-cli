@@ -1,6 +1,9 @@
 """Shared OKF parsing and formatting utilities."""
 
 import json
+import re
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -10,8 +13,15 @@ from rich.console import Console
 console = Console()
 err_console = Console(stderr=True)
 
-RESERVED = frozenset({"index.md", "log.md", "readme.md"})
-SPEC_RESERVED = frozenset({"index.md", "log.md", "agents.md"})
+OKF_VERSION = "0.3"
+
+# Filenames with a defined meaning at every level of the hierarchy (§3.1).
+RESERVED = frozenset({"index.md", "log.md"})
+SPEC_RESERVED = frozenset({"index.md", "log.md"})
+
+# Optional bundle-root index.md metadata keys (§8.1).
+_ROOT_INDEX_STRING_KEYS = ("okf_version", "title", "description", "license")
+_VERSION_RE = re.compile(r"^\d+\.\d+$")
 
 
 def yaml_val(v: str) -> str:
@@ -232,60 +242,134 @@ def dump_frontmatter(data: dict[str, Any]) -> str:
     return f"---\n{yaml_text}\n---"
 
 
-def check_file(rel: str, text: str) -> tuple[list[str], dict[str, Any] | None]:
-    """Check one bundle file against OKF v0.2 §11.
+def _starts_with_frontmatter(text: str) -> bool:
+    """Whether the file opens with a ``---`` frontmatter delimiter."""
+    return text.split("\n", 1)[0].strip() == "---"
+
+
+def _check_root_index_frontmatter(
+    fm: dict[str, Any],
+) -> tuple[list[str], list[str]]:
+    """Errors and warnings for bundle-root ``index.md`` metadata (§8.1)."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    for key in _ROOT_INDEX_STRING_KEYS:
+        value = fm.get(key)
+        if value is None or value == "":
+            continue
+        if not isinstance(value, str):
+            errors.append(f"index.md frontmatter '{key}' must be a string (§8.1)")
+    version = fm.get("okf_version")
+    if isinstance(version, str) and version.strip():
+        if not _VERSION_RE.match(version.strip()):
+            errors.append(
+                "index.md 'okf_version' must have the form '<major>.<minor>' (§12)"
+            )
+    for key in fm:
+        if isinstance(key, str) and (
+            key in _ROOT_INDEX_STRING_KEYS or key.startswith("x-")
+        ):
+            continue
+        warnings.append(
+            f"index.md frontmatter '{key}' is not a §8.1 key; "
+            "prefer an 'x-' extension key"
+        )
+    return errors, warnings
+
+
+@dataclass
+class FileCheck:
+    """Result of checking one bundle file against OKF v0.3."""
+
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    frontmatter: dict[str, Any] | None = None
+    is_concept: bool = False
+
+
+def check_file(rel: str, text: str) -> FileCheck:
+    """Check one bundle file against OKF v0.3 §3.2, §8, and §9.
 
     ``rel`` is the bundle-relative path with ``/`` separators; the bundle
-    root index is ``index.md``. Returns the problems found (without a path
-    prefix, so the caller can add one) and the parsed frontmatter (``None``
-    when there is no frontmatter or it is unparseable).
+    root index is ``index.md``. Messages carry no path prefix, so the caller
+    can add one.
+
+    A non-reserved ``.md`` file without frontmatter, or whose frontmatter has
+    no non-empty string ``type``, is *not a concept*: it produces a warning
+    and does not make the bundle non-conformant (§3.2, §11.1). A frontmatter
+    block that does not parse as a YAML mapping is still an error.
     """
     name_lower = Path(rel).name.lower()
     fm = parse_frontmatter(text)
-    problems: list[str] = []
+    check = FileCheck(frontmatter=fm)
 
-    if name_lower == "agents.md":
-        # Bundle guide; §11 places no rules on it.
-        return problems, fm
     if name_lower == "index.md":
-        if fm is not None:
-            if rel == "index.md":
-                extra = set(fm) - {"okf_version"}
-                if extra:
-                    problems.append(
-                        "index.md frontmatter may only contain 'okf_version' (§11)"
-                    )
-            else:
-                problems.append("index.md must not contain frontmatter (§6)")
+        if rel == "index.md":
+            if fm is not None:
+                index_errors, index_warnings = _check_root_index_frontmatter(fm)
+                check.errors.extend(index_errors)
+                check.warnings.extend(index_warnings)
+            elif _starts_with_frontmatter(text):
+                check.errors.append("unparseable YAML frontmatter")
+        elif fm is not None or _starts_with_frontmatter(text):
+            check.errors.append("index.md must not contain frontmatter (§8)")
     elif name_lower == "log.md":
-        if fm is not None:
-            problems.append("log.md must not contain frontmatter (§7)")
+        if fm is not None or _starts_with_frontmatter(text):
+            check.errors.append("log.md must not contain frontmatter (§9)")
     elif fm is None:
-        problems.append("missing or unparseable YAML frontmatter")
+        if _starts_with_frontmatter(text):
+            check.errors.append("unparseable YAML frontmatter")
+        else:
+            check.warnings.append("not a concept (no frontmatter)")
     else:
         type_value = fm.get("type")
         if not isinstance(type_value, str) or not type_value.strip():
-            problems.append("frontmatter missing non-empty 'type' field")
+            check.warnings.append("not a concept (no non-empty `type`)")
+        else:
+            check.is_concept = True
 
-    return problems, fm
+    return check
+
+
+def iter_concept_candidates(root: Path) -> Iterator[Path]:
+    """Yield the ``.md`` files under ``root`` that belong to the bundle.
+
+    Files and directories whose names start with ``.`` are not part of the
+    bundle (§3.2(4)), and a consumer does not follow symbolic links that
+    resolve outside the bundle root (§3.2(5)). Results follow ``Path.rglob``
+    order.
+    """
+    root_abs = root.resolve()
+    for path in sorted(root.rglob("*.md")):
+        try:
+            rel_parts = path.relative_to(root).parts
+        except ValueError:
+            continue
+        if any(part.startswith(".") for part in rel_parts):
+            continue
+        try:
+            path.resolve().relative_to(root_abs)
+        except (OSError, ValueError):
+            continue
+        yield path
 
 
 def check_conformance(dir_path: Path) -> tuple[list[str], list[str]]:
-    """Check OKF v0.2 conformance for a directory (§11).
+    """Check OKF v0.3 conformance for a directory (§11).
 
-    Returns (errors, warnings).  An empty directory produces no errors.
+    Returns (errors, warnings). An empty directory produces no errors.
 
-    §9 rules enforced:
-    1. Every non-reserved .md file must have parseable YAML frontmatter.
-    2. Every frontmatter must contain a non-empty 'type' field.
-    3. Reserved filenames (index.md, log.md) follow spec structure:
-       - index.md must not contain frontmatter (§6), except root
-         index.md may contain only 'okf_version' (§11).
-       - log.md must not contain frontmatter (§7).
+    Only two things invalidate a bundle (§11.1):
+
+    1. A frontmatter block in a ``.md`` file does not parse as a YAML mapping.
+    2. A reserved file (``index.md``, ``log.md``) violates §8 or §9.
+
+    A non-reserved ``.md`` file without a non-empty ``type`` is not a concept;
+    it is reported as a warning (§3.2).
     """
     errors: list[str] = []
     warnings: list[str] = []
-    for f in sorted(dir_path.rglob("*.md")):
+    for f in iter_concept_candidates(dir_path):
         rel = f.relative_to(dir_path).as_posix()
         try:
             text = f.read_text(encoding="utf-8")
@@ -295,7 +379,8 @@ def check_conformance(dir_path: Path) -> tuple[list[str], list[str]]:
         except OSError as exc:
             errors.append(f"{rel}: unreadable file ({exc.strerror or exc})")
             continue
-        problems, _fm = check_file(rel, text)
-        errors.extend(f"{rel}: {problem}" for problem in problems)
+        check = check_file(rel, text)
+        errors.extend(f"{rel}: {problem}" for problem in check.errors)
+        warnings.extend(f"{rel}: {warning}" for warning in check.warnings)
 
     return errors, warnings

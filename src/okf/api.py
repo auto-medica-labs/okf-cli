@@ -16,14 +16,17 @@ from typing import Any
 import yaml
 
 from okf.core import (
+    OKF_VERSION,
     RESERVED,
     SPEC_RESERVED,
     build_frontmatter,
     check_conformance,
     check_file,
     dump_frontmatter,
+    iter_concept_candidates,
     parse_frontmatter,
     parse_md_with_frontmatter,
+    yaml_val,
 )
 
 _LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
@@ -195,7 +198,46 @@ def _commit_staged_bundle(staged: Path, dst: Path) -> bool:
     return backup is not None
 
 
-def _index_texts(processed: list[tuple[Path, dict]]) -> dict[Path, str]:
+def _root_frontmatter_block(existing: dict[str, Any] | None) -> str:
+    """Render bundle-root ``index.md`` frontmatter (§8.1).
+
+    Every existing key is kept except the keys this generator owns
+    (``okf_version``), so regeneration never drops ``title``,
+    ``description``, ``license``, or extension keys.
+    """
+    lines = ["---", f"okf_version: {yaml_val(OKF_VERSION)}"]
+    for key, value in (existing or {}).items():
+        if key == "okf_version":
+            continue
+        lines.append(
+            yaml.safe_dump(
+                {key: value},
+                sort_keys=False,
+                default_flow_style=False,
+                allow_unicode=True,
+            ).rstrip("\n")
+        )
+    lines.append("---")
+    return "\n".join(lines)
+
+
+def _existing_root_frontmatter(root: Path) -> dict[str, Any]:
+    """Frontmatter of an existing bundle-root ``index.md``, minus owned keys."""
+    index_path = root / "index.md"
+    if not index_path.is_file():
+        return {}
+    try:
+        fm = parse_frontmatter(index_path.read_text(encoding="utf-8"))
+    except OSError:
+        return {}
+    return {key: value for key, value in (fm or {}).items() if key != "okf_version"}
+
+
+def _index_texts(
+    processed: list[tuple[Path, dict]],
+    *,
+    root_frontmatter: dict[str, Any] | None = None,
+) -> dict[Path, str]:
     """Render the index.md text of every directory that should have one.
 
     Returns a mapping from bundle-relative directory to the index content.
@@ -223,9 +265,7 @@ def _index_texts(processed: list[tuple[Path, dict]]) -> dict[Path, str]:
     for dir_path in sorted(set(dir_files.keys()) | set(dir_subdirs.keys())):
         lines: list[str] = []
         if dir_path == Path("."):
-            lines.append("---")
-            lines.append('okf_version: "0.2"')
-            lines.append("---")
+            lines.append(_root_frontmatter_block(root_frontmatter))
             lines.append("")
 
         entries = dir_files.get(dir_path, [])
@@ -253,10 +293,17 @@ def _index_texts(processed: list[tuple[Path, dict]]) -> dict[Path, str]:
     return texts
 
 
-def _empty_index_text(dir_path: Path) -> str:
-    """Minimal index content for a directory with nothing left to list."""
+def _empty_index_text(
+    dir_path: Path, root_frontmatter: dict[str, Any] | None = None
+) -> str:
+    """Minimal index content for a directory with nothing left to list.
+
+    A stale bundle-root index keeps its metadata (``title``,
+    ``description``, ``license``, extension keys) and declares the current
+    ``okf_version``; a stale subdirectory index becomes empty.
+    """
     if dir_path == Path("."):
-        return '---\nokf_version: "0.2"\n---\n\n'
+        return f"{_root_frontmatter_block(root_frontmatter)}\n\n"
     return ""
 
 
@@ -271,9 +318,11 @@ def _generate_indexes(
     directory), only ``reindex`` does. Emptying a stale index also counts
     as writing a file. Existing index files are kept unless ``overwrite`` is
     true (``reindex`` passes it) — in which case generated indexes are
-    rewritten even where unchanged, and stale ones emptied.
+    rewritten even where unchanged, and stale ones emptied. An existing
+    bundle-root frontmatter is preserved (§8.1).
     """
-    texts = _index_texts(processed)
+    root_frontmatter = _existing_root_frontmatter(dst)
+    texts = _index_texts(processed, root_frontmatter=root_frontmatter)
     written = 0
     emptied: list[Path] = []
     for dir_path, text in texts.items():
@@ -285,12 +334,14 @@ def _generate_indexes(
         written += 1
 
     if overwrite:
-        for index_path in dst.rglob("index.md"):
+        for index_path in iter_concept_candidates(dst):
+            if index_path.name != "index.md":
+                continue
             rel_dir = index_path.relative_to(dst).parent
             dir_path = Path(".") if rel_dir == Path(".") else rel_dir
             if dir_path in texts:
                 continue
-            text = _empty_index_text(dir_path)
+            text = _empty_index_text(dir_path, root_frontmatter)
             if index_path.read_text(encoding="utf-8") == text:
                 continue
             index_path.write_text(text, encoding="utf-8")
@@ -487,9 +538,10 @@ def bundle(
         errors.append(str(e))
         return BundleResult(0, dst, warnings, errors)
 
-    # Collect .md files (skip .okfignore and reserved)
+    # Collect .md files (skip .okfignore, reserved names, dot-paths, and
+    # symlinks that escape the source root)
     md_files: list[Path] = []
-    for f in sorted(src.rglob("*.md")):
+    for f in iter_concept_candidates(src):
         rel = f.relative_to(src)
         rel_posix = rel.as_posix()
 
@@ -656,8 +708,10 @@ def reindex(bundle_dir: str | Path) -> BundleResult:
     Rewrites every index.md the bundle needs (creating them where they are
     missing) and *empties* index files left behind by removed concepts or
     removed directories, so the listing never references a deleted concept.
-    Index files are never deleted; the bundle-root okf_version is kept.
-    Hand-written content in index.md files is discarded.
+    Index files are never deleted; a bundle-root index keeps its metadata
+    (``okf_version``, ``title``, ``description``, ``license``, extension
+    keys) per §8.1. Hand-written listing content in index.md files is
+    discarded.
 
     Args:
         bundle_dir: Path to an OKF bundle directory.
@@ -901,7 +955,7 @@ class Bundle:
         found: dict[str, _ConceptRecord] = {}
         scan_errors: list[str] = []
         try:
-            candidates = list(self.path.rglob("*.md"))
+            candidates = list(iter_concept_candidates(self.path))
         except OSError as exc:
             raise ValueError(
                 f"not an OKF-conformant bundle:\nscan failed: {exc.strerror or exc}"
@@ -958,20 +1012,18 @@ class Bundle:
                 search_fields=[],
             )
 
-        problems, fm = check_file(rel, text)
-        errors = [f"{rel}: {problem}" for problem in problems]
-        name_lower = Path(rel).name.lower()
-        concept_id: str | None = None
+        check = check_file(rel, text)
+        concept_id = rel[:-3] if check.is_concept else None
+        frontmatter = check.frontmatter if check.frontmatter is not None else {}
         fields: list[tuple[int, str]] = []
-        if name_lower not in SPEC_RESERVED and fm is not None:
-            concept_id = rel[:-3]
-            fields = _search_document(concept_id, fm)
+        if concept_id is not None:
+            fields = _search_document(concept_id, frontmatter)
         return _ConceptRecord(
             rel=rel,
             stamp=stamp,
-            errors=errors,
+            errors=[f"{rel}: {problem}" for problem in check.errors],
             concept_id=concept_id,
-            frontmatter=fm if fm is not None else {},
+            frontmatter=frontmatter,
             search_fields=fields,
         )
 
@@ -1308,11 +1360,12 @@ def _render_concept(frontmatter: dict[str, Any], body: str) -> str:
 
 
 def validate_concept(frontmatter: dict[str, Any], body: str) -> ValidateResult:
-    """Check one concept before it is written (OKF v0.2 §11 rules).
+    """Check one concept before it is written (OKF v0.3 §4, §11).
 
     The frontmatter is rendered to YAML and parsed back, so values that
     YAML cannot represent — or that break the frontmatter block — are
-    reported as errors too.
+    reported as errors too. Unlike bundle conformance, the writer contract
+    still requires a non-empty string ``type``.
 
     Returns:
         ValidateResult with ``total_files=1``.
@@ -1327,8 +1380,13 @@ def validate_concept(frontmatter: dict[str, Any], body: str) -> ValidateResult:
     except (yaml.YAMLError, ValueError, TypeError) as exc:
         return ValidateResult(1, [f"frontmatter cannot be written as YAML: {exc}"])
 
-    problems, parsed = check_file("concept.md", text)
-    if not problems and parsed != frontmatter:
+    check = check_file("concept.md", text)
+    problems = list(check.errors)
+    if not check.is_concept:
+        # Writer contract: a concept must always declare a non-empty type,
+        # even though a bundle may contain non-concept .md files (§3.2).
+        problems.append("frontmatter missing non-empty 'type' field")
+    if not problems and check.frontmatter != frontmatter:
         problems.append("frontmatter does not survive a YAML round trip")
     return ValidateResult(1, problems)
 
@@ -1389,20 +1447,21 @@ def write_concept(
 
 
 def validate(bundle_dir: str | Path) -> ValidateResult:
-    """Check whether a directory conforms to the OKF v0.2 specification (§11).
+    """Check whether a directory conforms to OKF v0.3 (§11).
 
     Args:
         bundle_dir: Path to check.
 
     Returns:
-        ValidateResult with file count, errors, and warnings.
+        ValidateResult with file count, errors, and warnings. Non-concept
+        ``.md`` files are warnings, not errors (§3.2, §11.1).
     """
     dir_path = Path(bundle_dir)
 
     if not dir_path.is_dir():
         raise NotADirectoryError(f"'{dir_path}' is not a directory")
 
-    md_files = sorted(dir_path.rglob("*.md"))
+    md_files = list(iter_concept_candidates(dir_path))
     if not md_files:
         return ValidateResult(total_files=0, errors=["No .md files found"], warnings=[])
 

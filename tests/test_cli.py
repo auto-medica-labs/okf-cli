@@ -168,22 +168,42 @@ def test_validate_not_a_dir_shows_error(tmp_path: Path):
     assert "not a directory" in result.output
 
 
-def test_validate_shows_error_count(tmp_path: Path):
+def test_validate_shows_error_and_warning_counts(tmp_path: Path):
     d = tmp_path / "bundle"
     d.mkdir()
     _write(
         d,
         {
             "good.md": "---\ntype: ref\n---\n\nBody.",
-            "bad1.md": "No frontmatter.",
-            "bad2.md": "---\ntitle: X\n---\n\nBody.",
+            "unparseable.md": "---\ntype: [unclosed\n---\n\nBody.",
+            "README.md": "No frontmatter.",
         },
     )
+    (d / "log.md").write_text("---\nversion: 1\n---\n\n## Log")
 
     result = runner.invoke(app, ["validate", str(d)])
     assert result.exit_code == 1
     assert "2 errors" in result.output
-    assert "1 ok" in result.output
+    assert "1 warnings" in result.output
+    assert "2 ok" in result.output
+
+
+def test_validate_non_concepts_only_warn(tmp_path: Path):
+    d = tmp_path / "bundle"
+    d.mkdir()
+    _write(
+        d,
+        {
+            "good.md": "---\ntype: ref\n---\n\nBody.",
+            "README.md": "No frontmatter.",
+            "CONTRIBUTING.md": "---\ntitle: Contributing\n---\n\nBody.",
+        },
+    )
+
+    result = runner.invoke(app, ["validate", str(d)])
+    assert result.exit_code == 0
+    assert "Warning: README.md: not a concept (no frontmatter)" in result.output
+    assert "Warning: CONTRIBUTING.md: not a concept" in result.output
 
 
 # ---------------------------------------------------------------------------
@@ -194,7 +214,7 @@ def test_validate_shows_error_count(tmp_path: Path):
 def test_list_non_conformant_shows_message(tmp_path: Path):
     d = tmp_path / "raw"
     d.mkdir()
-    _write(d, {"notes.md": "# Notes\n\n> Notes.\n\nBody."})
+    _write(d, {"notes.md": "---\ntype: [unclosed\n---\n\nBody."})
 
     result = runner.invoke(app, ["list", str(d)])
     assert result.exit_code == 1
@@ -299,7 +319,7 @@ def test_read_traversal_shows_error(tmp_path: Path):
 def test_read_non_conformant_shows_message(tmp_path: Path):
     d = tmp_path / "raw"
     d.mkdir()
-    _write(d, {"notes.md": "# Notes\n\n> Notes.\n\nBody."})
+    _write(d, {"notes.md": "---\ntype: [unclosed\n---\n\nBody."})
 
     result = runner.invoke(app, ["read", str(d), "notes"])
     assert result.exit_code == 1
@@ -340,7 +360,7 @@ def test_reindex_empties_stale_indexes_and_warns(tmp_path: Path):
 def test_reindex_non_conformant_shows_message(tmp_path: Path):
     d = tmp_path / "raw"
     d.mkdir()
-    _write(d, {"notes.md": "# Notes\n\nBody."})
+    _write(d, {"notes.md": "---\ntype: [unclosed\n---\n\nBody."})
 
     result = runner.invoke(app, ["reindex", str(d)])
 

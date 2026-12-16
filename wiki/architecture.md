@@ -50,8 +50,13 @@ Internal helpers (not public API): `_iter_links`, `_resolve_md_target`, `_load_o
 
 ### `src/okf/core.py` — shared utilities
 
-- `RESERVED` — filenames `bundle` skips: `index.md`, `log.md`, `readme.md`.
-- `SPEC_RESERVED` — spec-level reserved names: `index.md`, `log.md`, `agents.md`.
+- `RESERVED` — filenames `bundle` skips: `index.md`, `log.md`.
+- `SPEC_RESERVED` — spec-level reserved names: `index.md`, `log.md`.
+- `OKF_VERSION` — the OKF version the producer declares (`"0.3"`).
+- `check_file(rel, text)` — returns a `FileCheck` (`errors`, `warnings`,
+  `frontmatter`, `is_concept`); non-concept `.md` files only warn.
+- `iter_concept_candidates(root)` — the one bundle scan: every `.md` file
+  under the root, excluding dot-paths and symlinks that resolve outside it.
 - `build_frontmatter(type_, title, description, generated, extras)` — YAML
   frontmatter rendered with `yaml.safe_dump`; `extras` are producer-defined
   keys preserved from input frontmatter.
@@ -62,10 +67,12 @@ Internal helpers (not public API): `_iter_links`, `_resolve_md_target`, `_load_o
 - `parse_frontmatter(text)` — parses YAML frontmatter, returns `None` for invalid.
 - `dump_frontmatter(data)` — renders a frontmatter mapping as a `---` block,
   `type`/`title`/`description` first, other keys in the mapping's order.
-- `check_file(rel, text)` — §11 rules for one file; returns problems (no path
-  prefix) and the parsed frontmatter. Shared by `check_conformance`, `Bundle`
-  and `validate_concept`.
-- `check_conformance(directory)` — validates OKF v0.2 §11, returns `(errors, warnings)`.
+- `check_file(rel, text)` — §3.2/§8/§9 rules for one file; returns a
+  `FileCheck` (errors and warnings without a path prefix, parsed frontmatter,
+  `is_concept`). Shared by `check_conformance`, `Bundle`, and
+  `validate_concept` (which keeps the writer-only `type` requirement).
+- `check_conformance(directory)` — validates OKF v0.3 §11, returns
+  `(errors, warnings)`.
 
 ### Command wrappers (`src/okf/commands/`)
 
@@ -114,16 +121,22 @@ The command opens a `Bundle` once (refusing non-conformant bundles) and hands it
 
 ## Shared invariants
 
-- Reserved name handling differs by phase:
-  - Bundling phase skips `index.md`, `log.md`, `README.md` (`RESERVED`).
-  - Spec-conformance phase reserves `index.md`, `log.md`, `agents.md` (`SPEC_RESERVED`). `agents.md` is reserved but skipped during conformance checks (not an error).
+- Reserved filename handling:
+  - `index.md` and `log.md` are reserved at every level (`RESERVED` and
+    `SPEC_RESERVED`).
+  - `README.md` and `AGENTS.md` are ordinary files. A `.md` file is a concept
+    only when its frontmatter has a non-empty string `type`; otherwise it is a
+    non-concept that produces a warning, never a conformance error.
 - `.okfignore` matching is exact-path or folder-prefix (`_is_ignored`); folder
   entries may be written as `dir/`, `dir/*`, or `dir/**` and all normalize to
   `dir/`.
 - Non-UTF-8 markdown is a conformance error.
-- `type` frontmatter is required and must be non-empty for non-reserved concept files.
+- The only bundle-invalidating errors are an unparseable YAML frontmatter block
+  and a reserved file that violates §8/§9.
 - Bundling preserves arbitrary producer-defined frontmatter keys; only `type`,
   `generated`, and `okf_version` are overwritten or dropped.
+- The bundle scan (`iter_concept_candidates`) excludes dot-paths and symlinks
+  that resolve outside the bundle root, for both validation and `Bundle`.
 
 Source: `src/okf/core.py` (constants), `src/okf/api.py` (enforcement).
 

@@ -106,7 +106,7 @@ def test_build_frontmatter_drops_reserved_extras():
         extras={
             "type": "ignored",
             "generated": {"by": "ignored", "at": "ignored"},
-            "okf_version": "0.2",
+            "okf_version": "0.3",
             "custom": "kept",
         },
     )
@@ -257,23 +257,23 @@ def test_check_conformance_accepts_valid_bundle(tmp_path: Path):
     assert check_conformance(tmp_path) == ([], [])
 
 
-def test_check_conformance_requires_frontmatter_and_type(tmp_path: Path):
+def test_check_conformance_non_concepts_are_warnings(tmp_path: Path):
     (tmp_path / "missing.md").write_text("# Title\n\nBody.")
     (tmp_path / "no_type.md").write_text("---\ntitle: Thing\n---\n\nBody.")
     (tmp_path / "empty_type.md").write_text("---\ntype: \n---\n\nBody.")
 
     errors, warnings = check_conformance(tmp_path)
 
-    assert warnings == []
-    assert errors == [
-        "empty_type.md: frontmatter missing non-empty 'type' field",
-        "missing.md: missing or unparseable YAML frontmatter",
-        "no_type.md: frontmatter missing non-empty 'type' field",
+    assert errors == []
+    assert warnings == [
+        "empty_type.md: not a concept (no non-empty `type`)",
+        "missing.md: not a concept (no frontmatter)",
+        "no_type.md: not a concept (no non-empty `type`)",
     ]
 
 
 def test_check_conformance_validates_reserved_frontmatter(tmp_path: Path):
-    (tmp_path / "index.md").write_text("---\ntitle: Wrong\n---\n\n# Contents")
+    (tmp_path / "index.md").write_text("---\ntitle: Acme\n---\n\n# Contents")
     (tmp_path / "nested").mkdir()
     (tmp_path / "nested" / "index.md").write_text("---\ntype: index\n---\n")
     (tmp_path / "log.md").write_text("---\nversion: 1\n---\n")
@@ -282,16 +282,74 @@ def test_check_conformance_validates_reserved_frontmatter(tmp_path: Path):
 
     assert warnings == []
     assert errors == [
-        "index.md: index.md frontmatter may only contain 'okf_version' (§11)",
-        "log.md: log.md must not contain frontmatter (§7)",
-        "nested/index.md: index.md must not contain frontmatter (§6)",
+        "log.md: log.md must not contain frontmatter (§9)",
+        "nested/index.md: index.md must not contain frontmatter (§8)",
     ]
 
 
-def test_check_conformance_allows_only_okf_version_in_root_index(tmp_path: Path):
-    (tmp_path / "index.md").write_text('---\nokf_version: "0.2"\n---\n\n# Contents')
+def test_check_conformance_allows_root_index_metadata(tmp_path: Path):
+    (tmp_path / "index.md").write_text(
+        '---\nokf_version: "0.3"\ntitle: Acme retail\n'
+        "description: Tables and metrics for Acme retail.\n"
+        "license: CC-BY-4.0\nx-acme-owner: team:data\n---\n\n# Contents"
+    )
 
     assert check_conformance(tmp_path) == ([], [])
+
+
+def test_check_conformance_warns_on_non_extension_root_index_key(tmp_path: Path):
+    (tmp_path / "index.md").write_text(
+        '---\nokf_version: "0.3"\nowner: team:data\n---\n\n# Contents'
+    )
+
+    errors, warnings = check_conformance(tmp_path)
+
+    assert errors == []
+    assert warnings == [
+        "index.md: index.md frontmatter 'owner' is not a §8.1 key; "
+        "prefer an 'x-' extension key"
+    ]
+
+
+def test_check_conformance_rejects_invalid_root_index_metadata(tmp_path: Path):
+    (tmp_path / "index.md").write_text(
+        '---\nokf_version: "0.3"\ntitle: [not, a, string]\n---\n\n# Contents'
+    )
+
+    errors, warnings = check_conformance(tmp_path)
+
+    assert warnings == []
+    assert errors == ["index.md: index.md frontmatter 'title' must be a string (§8.1)"]
+
+
+def test_check_conformance_ignores_dot_paths(tmp_path: Path):
+    (tmp_path / ".hidden").mkdir()
+    (tmp_path / ".hidden" / "secret.md").write_text("No frontmatter.")
+    (tmp_path / ".dot.md").write_text("No frontmatter.")
+    (tmp_path / "ok.md").write_text("---\ntype: ref\n---\n\nBody.")
+
+    assert check_conformance(tmp_path) == ([], [])
+
+
+def test_check_conformance_ignores_symlinks_outside_root(tmp_path: Path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "escape.md").write_text("No frontmatter.")
+    root = tmp_path / "bundle"
+    root.mkdir()
+    (root / "ok.md").write_text("---\ntype: ref\n---\n\nBody.")
+    (root / "escape.md").symlink_to(outside / "escape.md")
+
+    assert check_conformance(root) == ([], [])
+
+
+def test_check_conformance_reports_unparseable_frontmatter(tmp_path: Path):
+    (tmp_path / "bad.md").write_text("---\ntype: [unclosed\n---\n\nBody.")
+
+    errors, warnings = check_conformance(tmp_path)
+
+    assert warnings == []
+    assert errors == ["bad.md: unparseable YAML frontmatter"]
 
 
 def test_check_conformance_reports_non_utf8_files(tmp_path: Path):

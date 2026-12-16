@@ -122,6 +122,16 @@ class TestBundle:
         assert "by" in fm["generated"]
         assert "at" in fm["generated"]
 
+    def test_root_index_declares_okf_version(self, tmp_path: Path):
+        src = tmp_path / "src"
+        dst = tmp_path / "out"
+        src.mkdir()
+        _write(src, {"tables/a.md": "# A\n\n> Desc.\n"})
+
+        bundle(src, dst)
+
+        assert _read_frontmatter(dst / "index.md") == {"okf_version": "0.3"}
+
     def test_skip_reserved(self, tmp_path: Path):
         src = tmp_path / "src"
         dst = tmp_path / "out"
@@ -138,8 +148,11 @@ class TestBundle:
 
         result = bundle(src, dst)
 
-        assert result.files_written == 1
+        # index.md and log.md are reserved; README.md is an ordinary source
+        # file that the bundler converts, like any other plain markdown.
+        assert result.files_written == 2
         assert any("reserved" in w.lower() for w in result.warnings)
+        assert (dst / "README.md").exists()
 
     def test_skip_okfignore(self, tmp_path: Path):
         src = tmp_path / "src"
@@ -924,6 +937,27 @@ class TestListConcepts:
         cids = list_concepts(d)
         assert "README" in cids
 
+    def test_agents_is_a_concept_when_it_declares_a_type(self, tmp_path: Path):
+        d = tmp_path / "bundle"
+        d.mkdir()
+        _write(d, {"AGENTS.md": "---\ntype: guide\n---\n\nNavigation guide."})
+
+        assert list_concepts(d) == ["AGENTS"]
+
+    def test_non_concept_markdown_is_not_listed(self, tmp_path: Path):
+        d = tmp_path / "bundle"
+        d.mkdir()
+        _write(
+            d,
+            {
+                "README.md": "# Just a readme.",
+                "CONTRIBUTING.md": "---\ntitle: Contributing\n---\n\nBody.",
+                "tables/a.md": "---\ntype: table\n---\n\nBody.",
+            },
+        )
+
+        assert list_concepts(d) == ["tables/a"]
+
     def test_empty_bundle(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
@@ -934,7 +968,7 @@ class TestListConcepts:
     def test_not_conformant(self, tmp_path: Path):
         d = tmp_path / "raw"
         d.mkdir()
-        _write(d, {"plain.md": "# Title\n\n> Desc.\n\nBody."})
+        _write(d, {"plain.md": "---\ntype: [unclosed\n---\n\nBody."})
 
         with pytest.raises(ValueError, match="not an OKF-conformant"):
             list_concepts(d)
@@ -1043,7 +1077,7 @@ class TestListEntries:
     def test_not_conformant(self, tmp_path: Path):
         d = tmp_path / "raw"
         d.mkdir()
-        _write(d, {"plain.md": "# Title\n\n> Desc.\n\nBody."})
+        _write(d, {"plain.md": "---\ntype: [unclosed\n---\n\nBody."})
 
         with pytest.raises(ValueError, match="not an OKF-conformant"):
             list_entries(d)
@@ -1133,7 +1167,7 @@ class TestShowConcept:
     def test_not_conformant(self, tmp_path: Path):
         d = tmp_path / "raw"
         d.mkdir()
-        _write(d, {"plain.md": "# Title\n\n> Desc.\n\nBody."})
+        _write(d, {"plain.md": "---\ntype: [unclosed\n---\n\nBody."})
 
         with pytest.raises(ValueError, match="not an OKF-conformant"):
             show_concept(d, "plain")
@@ -1161,7 +1195,7 @@ class TestValidate:
     def test_non_conformant(self, tmp_path: Path):
         d = tmp_path / "raw"
         d.mkdir()
-        _write(d, {"plain.md": "# Title\n\n> Desc.\n\nBody."})
+        _write(d, {"plain.md": "---\ntype: [unclosed\n---\n\nBody."})
 
         result = validate(d)
 
@@ -1181,59 +1215,59 @@ class TestValidate:
         with pytest.raises(NotADirectoryError):
             validate(tmp_path / "nope")
 
-    def test_missing_frontmatter(self, tmp_path: Path):
+    def test_missing_frontmatter_is_a_warning(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"bad.md": "# Title\n\nNo frontmatter."})
 
         result = validate(d)
-        assert not result.ok
-        assert any("missing or unparseable" in e for e in result.errors)
+        assert result.ok
+        assert any("not a concept (no frontmatter)" in w for w in result.warnings)
 
-    def test_empty_type(self, tmp_path: Path):
+    def test_empty_type_is_a_warning(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"bad.md": '---\ntype: ""\n---\n\nBody.'})
 
         result = validate(d)
-        assert not result.ok
-        assert any("missing non-empty 'type'" in e for e in result.errors)
+        assert result.ok
+        assert any("not a concept (no non-empty `type`)" in w for w in result.warnings)
 
-    def test_whitespace_only_type(self, tmp_path: Path):
+    def test_whitespace_only_type_is_a_warning(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"bad.md": '---\ntype: "   "\n---\n\nBody.'})
 
         result = validate(d)
-        assert not result.ok
-        assert any("missing non-empty 'type'" in e for e in result.errors)
+        assert result.ok
+        assert any("not a concept (no non-empty `type`)" in w for w in result.warnings)
 
-    def test_non_string_type(self, tmp_path: Path):
+    def test_non_string_type_is_a_warning(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"bad.md": "---\ntype: true\n---\n\nBody."})
 
         result = validate(d)
-        assert not result.ok
-        assert any("missing non-empty 'type'" in e for e in result.errors)
+        assert result.ok
+        assert any("not a concept (no non-empty `type`)" in w for w in result.warnings)
 
-    def test_malformed_yaml(self, tmp_path: Path):
+    def test_malformed_yaml_is_an_error(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"bad.md": "---\ntype: [unclosed\n---\n\nBody."})
 
         result = validate(d)
         assert not result.ok
-        assert any("missing or unparseable" in e for e in result.errors)
+        assert any("unparseable YAML frontmatter" in e for e in result.errors)
 
-    def test_non_dict_frontmatter(self, tmp_path: Path):
+    def test_non_dict_frontmatter_is_an_error(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"bad.md": "---\n- item1\n- item2\n---\n\nBody."})
 
         result = validate(d)
         assert not result.ok
-        assert any("missing or unparseable" in e for e in result.errors)
+        assert any("unparseable YAML frontmatter" in e for e in result.errors)
 
     def test_non_utf8_file(self, tmp_path: Path):
         d = tmp_path / "bundle"
@@ -1268,20 +1302,35 @@ class TestValidate:
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"tables/a.md": "---\ntype: ref\n---\n\nBody."})
-        (d / "index.md").write_text('---\nokf_version: "0.2"\n---\n\n# Contents')
+        (d / "index.md").write_text('---\nokf_version: "0.3"\n---\n\n# Contents')
 
         result = validate(d)
         assert result.ok
 
-    def test_root_index_md_extra_fields_fails(self, tmp_path: Path):
+    def test_root_index_md_bundle_metadata_ok(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"tables/a.md": "---\ntype: ref\n---\n\nBody."})
-        (d / "index.md").write_text('---\nokf_version: "0.2"\ntitle: Extra\n---')
+        (d / "index.md").write_text(
+            '---\nokf_version: "0.3"\ntitle: Acme retail\n'
+            "description: Tables and metrics for Acme retail.\n"
+            "license: CC-BY-4.0\n---\n\n# Contents"
+        )
+
+        result = validate(d)
+        assert result.ok
+
+    def test_root_index_md_invalid_metadata_shape_fails(self, tmp_path: Path):
+        d = tmp_path / "bundle"
+        d.mkdir()
+        _write(d, {"tables/a.md": "---\ntype: ref\n---\n\nBody."})
+        (d / "index.md").write_text(
+            '---\nokf_version: "0.3"\ntitle: [not, a, string]\n---'
+        )
 
         result = validate(d)
         assert not result.ok
-        assert any("may only contain" in e for e in result.errors)
+        assert any("'title' must be a string" in e for e in result.errors)
 
     def test_log_md_no_frontmatter_ok(self, tmp_path: Path):
         d = tmp_path / "bundle"
@@ -1310,16 +1359,16 @@ class TestValidate:
         result = validate(d)
         assert result.ok
 
-    def test_readme_missing_frontmatter_fails(self, tmp_path: Path):
+    def test_readme_missing_frontmatter_warns(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"README.md": "Just a readme."})
 
         result = validate(d)
-        assert not result.ok
-        assert any("missing or unparseable" in e for e in result.errors)
+        assert result.ok
+        assert any("not a concept (no frontmatter)" in w for w in result.warnings)
 
-    def test_agents_md_skipped(self, tmp_path: Path):
+    def test_agents_md_is_a_non_concept_warning(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"tables/a.md": "---\ntype: ref\n---\n\nBody."})
@@ -1327,6 +1376,7 @@ class TestValidate:
 
         result = validate(d)
         assert result.ok
+        assert any(w.startswith("AGENTS.md:") for w in result.warnings)
 
     def test_multiple_errors(self, tmp_path: Path):
         d = tmp_path / "bundle"
@@ -1335,14 +1385,16 @@ class TestValidate:
             d,
             {
                 "good.md": "---\ntype: ref\n---\n\nBody.",
-                "bad1.md": "No frontmatter.",
-                "bad2.md": "---\ntitle: X\n---\n\nBody.",
+                "unparseable.md": "---\ntype: [unclosed\n---\n\nBody.",
+                "no_type.md": "---\ntitle: X\n---\n\nBody.",
             },
         )
+        (d / "log.md").write_text("---\nversion: 1\n---\n\n## Log")
 
         result = validate(d)
         assert not result.ok
         assert len(result.errors) == 2
+        assert len(result.warnings) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1434,7 +1486,32 @@ class TestReindex:
 
         reindex(dst)
 
-        assert _read_frontmatter(dst / "index.md") == {"okf_version": "0.2"}
+        assert _read_frontmatter(dst / "index.md") == {"okf_version": "0.3"}
+
+    def test_preserves_root_index_metadata(self, tmp_path: Path):
+        src = tmp_path / "src"
+        dst = tmp_path / "out"
+        src.mkdir()
+        _write(src, {"tables/a.md": "# A\n\n> Desc.\n"})
+        bundle(src, dst)
+        (dst / "index.md").write_text(
+            '---\nokf_version: "0.3"\ntitle: Acme retail\n'
+            "description: Tables and metrics for Acme retail.\n"
+            "license: CC-BY-4.0\nx-acme-owner: team:data\n---\n\n# Stale\n"
+        )
+
+        reindex(dst)
+
+        fm = _read_frontmatter(dst / "index.md")
+        assert fm == {
+            "okf_version": "0.3",
+            "title": "Acme retail",
+            "description": "Tables and metrics for Acme retail.",
+            "license": "CC-BY-4.0",
+            "x-acme-owner": "team:data",
+        }
+        assert "[tables](tables/)" in (dst / "index.md").read_text()
+        assert "[A](a.md)" in (dst / "tables" / "index.md").read_text()
 
     def test_passes_validate(self, tmp_path: Path):
         src = tmp_path / "src"
@@ -1453,7 +1530,7 @@ class TestReindex:
     def test_rejects_non_conformant_bundle(self, tmp_path: Path):
         d = tmp_path / "raw"
         d.mkdir()
-        _write(d, {"plain.md": "# Title\n\n> Desc.\n\nBody."})
+        _write(d, {"plain.md": "---\ntype: [unclosed\n---\n\nBody."})
 
         with pytest.raises(ValueError, match="not an OKF-conformant"):
             reindex(d)
@@ -1781,7 +1858,7 @@ class TestBundleOpen:
 
     def test_rejects_nonconformant(self, tmp_path: Path):
         d = _sample(tmp_path)
-        _write(d, {"broken.md": "no frontmatter\n"})
+        _write(d, {"broken.md": "---\ntype: [unclosed\n---\n\nBody.\n"})
 
         with pytest.raises(ValueError, match="not an OKF-conformant bundle"):
             Bundle.open(d)
@@ -1812,7 +1889,7 @@ class TestBundleOpen:
         d = _sample(tmp_path)
         bundle = Bundle.open(d)
         before = bundle.ids()
-        _write(d, {"broken.md": "no frontmatter\n"})
+        _write(d, {"broken.md": "---\ntype: [unclosed\n---\n\nBody.\n"})
 
         with pytest.raises(ValueError, match="broken.md"):
             bundle.refresh()
@@ -2121,7 +2198,7 @@ class TestWriteConcept:
 
         assert list(tmp_path.iterdir()) == []
 
-    @pytest.mark.parametrize("bad_id", ["", "../escape", "index", "dir/log", "agents"])
+    @pytest.mark.parametrize("bad_id", ["", "../escape", "index", "dir/log"])
     def test_rejects_unsafe_or_reserved_ids(self, tmp_path: Path, bad_id: str):
         with pytest.raises(ValueError):
             write_concept(tmp_path, bad_id, {"type": "X"}, "")
@@ -2146,9 +2223,14 @@ class TestReindexStaleIndexes:
         assert "features/export/index.md" in result.warnings[0]
         assert (d / "features" / "export" / "index.md").read_text() == ""
 
-    def test_empties_stale_root_index_but_keeps_okf_version(self, tmp_path: Path):
+    def test_empties_stale_root_index_but_keeps_metadata(self, tmp_path: Path):
         d = _sample(tmp_path)
         reindex(d)
+        (d / "index.md").write_text(
+            '---\nokf_version: "0.3"\ntitle: Acme retail\n'
+            "description: Tables and metrics for Acme retail.\n"
+            "license: CC-BY-4.0\n---\n\n# Contents\n"
+        )
         for f in d.rglob("*.md"):
             if f.name != "index.md":
                 f.unlink()
@@ -2156,7 +2238,10 @@ class TestReindexStaleIndexes:
         result = reindex(d)
 
         assert any("index.md" in w for w in result.warnings)
-        assert (d / "index.md").read_text() == '---\nokf_version: "0.2"\n---\n\n'
+        text = (d / "index.md").read_text()
+        assert text.startswith('---\nokf_version: "0.3"\ntitle: Acme retail\n')
+        assert "description: Tables and metrics for Acme retail." in text
+        assert "license: CC-BY-4.0" in text
 
     def test_clean_reindex_reports_no_emptied_files(self, tmp_path: Path):
         d = _sample(tmp_path)

@@ -46,7 +46,8 @@ uv run okf bundle <input-dir> [output-dir] [--default-type <type>] [--force] [--
 Important behavior:
 
 - Root-level markdown uses input directory name as type if `--default-type` not specified.
-- Reserved filenames skipped during bundling (`index.md`, `log.md`, `README.md`).
+- Reserved filenames skipped during bundling (`index.md`, `log.md`); a source
+  `README.md` or `AGENTS.md` is converted like any other plain-markdown file.
 - `.okfignore` in input root can skip exact bundle-relative paths or whole
   folders (`dir/`, `dir/*`, `dir/**` all mean "everything under `dir/`").
 - Pre-existing YAML frontmatter in source files is merged into the output concept:
