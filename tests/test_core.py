@@ -230,8 +230,9 @@ def test_parse_frontmatter_missing_closing():
     assert parse_frontmatter("---\ntype: table\nBody.") is None
 
 
-def test_parse_frontmatter_empty():
-    assert parse_frontmatter("---\n---\nBody.") == {}
+@pytest.mark.parametrize("yaml_content", ["", "null", "~"])
+def test_parse_frontmatter_requires_a_yaml_mapping(yaml_content: str):
+    assert parse_frontmatter(f"---\n{yaml_content}\n---\nBody.") is None
 
 
 def test_parse_frontmatter_empty_file():
@@ -601,13 +602,22 @@ def test_parse_md_with_frontmatter_title_override():
     assert body == "# Body Title\n\n> Desc\n\nBody."
 
 
-def test_parse_md_with_frontmatter_empty_frontmatter():
+def test_parse_md_with_frontmatter_empty_frontmatter_falls_back():
     text = "---\n---\n\n# Title\n\n> Desc\n\nBody."
 
-    fm, title, description, body = parse_md_with_frontmatter(text)
+    fm, title, _description, body = parse_md_with_frontmatter(text)
 
     assert fm == {}
-    assert title == "Title"
+    assert title == ""
+    assert body == text
+
+
+@pytest.mark.parametrize("yaml_content", ["", "null", "~"])
+def test_parse_md_with_frontmatter_non_mapping_strict_raises(yaml_content: str):
+    text = f"---\n{yaml_content}\n---\n\nBody."
+
+    with pytest.raises(ValueError, match="YAML mapping"):
+        parse_md_with_frontmatter(text, strict=True)
 
 
 def test_parse_md_with_frontmatter_malformed_normal_fallback():

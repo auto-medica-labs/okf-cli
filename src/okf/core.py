@@ -431,9 +431,7 @@ def parse_md_with_frontmatter(
             raise ValueError(f"Malformed YAML frontmatter: {exc}") from exc
         return {}, *parse_md(text)
 
-    if frontmatter is None:
-        frontmatter = {}
-    elif not isinstance(frontmatter, dict):
+    if not isinstance(frontmatter, dict):
         if strict:
             raise ValueError("Frontmatter must be a YAML mapping")
         return {}, *parse_md(text)
@@ -446,9 +444,9 @@ def parse_md_with_frontmatter(
 def parse_frontmatter(text: str) -> dict[str, Any] | None:
     """Parse YAML frontmatter from an OKF concept file.
 
-    Returns dict of key-value pairs, or None if frontmatter is missing
-    or malformed (no exact delimiters, or invalid YAML). Raises
-    ``DuplicateFrontmatterKeyError`` for duplicate keys.
+    Returns dict of key-value pairs, or None if frontmatter is missing,
+    malformed, or not a YAML mapping. Raises ``DuplicateFrontmatterKeyError``
+    for duplicate keys.
     """
     bounds = _frontmatter_bounds(text)
     if bounds is None:
@@ -462,8 +460,6 @@ def parse_frontmatter(text: str) -> dict[str, Any] | None:
         raise
     except yaml.YAMLError:
         return None
-    if result is None:
-        return {}
     if not isinstance(result, dict):
         return None
     return result

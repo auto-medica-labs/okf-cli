@@ -1328,10 +1328,13 @@ class TestValidate:
         assert not result.ok
         assert any("unparseable YAML frontmatter" in e for e in result.errors)
 
-    def test_non_dict_frontmatter_is_an_error(self, tmp_path: Path):
+    @pytest.mark.parametrize("yaml_content", ["- item1\n- item2", "", "null", "~"])
+    def test_non_mapping_frontmatter_is_an_error(
+        self, tmp_path: Path, yaml_content: str
+    ):
         d = tmp_path / "bundle"
         d.mkdir()
-        _write(d, {"bad.md": "---\n- item1\n- item2\n---\n\nBody."})
+        _write(d, {"bad.md": f"---\n{yaml_content}\n---\n\nBody."})
 
         result = validate(d)
         assert not result.ok
