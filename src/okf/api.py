@@ -92,6 +92,21 @@ class ConceptContent:
     superseded_by: str | None = None
 
 
+@dataclass
+class Computation:
+    """A located Attested Computation contract; never executed or attested."""
+
+    concept_id: str
+    runtime: str | None
+    parameters: list[dict[str, Any]]
+    text: str | None
+    path: str | None
+    executor: dict[str, Any] | None
+    attester: dict[str, Any] | None
+    attestable: bool
+    warnings: list[str] = field(default_factory=list)
+
+
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
@@ -896,6 +911,29 @@ def _section_lines(body: str, section: str) -> str | None:
     return None
 
 
+def _first_fenced_block(section: str) -> str | None:
+    """Return the first fenced code block's contents, or ``None``."""
+    lines = section.splitlines()
+    for start, line in enumerate(lines):
+        opening = _FENCE_RE.match(line)
+        if opening is None:
+            continue
+        marker_run = opening.group(1)
+        marker = marker_run[0]
+        minimum_length = len(marker_run)
+        closing_re = re.compile(
+            rf"^[ ]{{0,3}}{re.escape(marker)}{{{minimum_length},}}[ \t]*$"
+        )
+        contents: list[str] = []
+        for candidate in lines[start + 1 :]:
+            if closing_re.fullmatch(candidate):
+                return "\n".join(contents)
+            contents.append(candidate)
+        # A fenced block that reaches EOF is still a Markdown code block.
+        return "\n".join(contents)
+    return None
+
+
 def _concept_file(root: Path, concept_id: str) -> Path:
     """Resolve a concept ID to a file inside ``root``.
 
@@ -1277,6 +1315,140 @@ class Bundle:
             ),
         )
 
+    def computation(self, concept_id: str) -> Computation:
+        """Locate an Attested Computation's code without running it.
+
+        A non-empty ``computation`` path takes precedence over inline code.
+        Its resolved file must remain inside the bundle root; a path that
+        escapes via ``..`` or a symlink raises ``ValueError`` and is never
+        read. Otherwise, the first fenced block under the ``Computation``
+        section is returned.
+
+        Missing runtime, attester, parameters, or computation do not make
+        the bundle invalid. ``attestable`` is true only when a runtime,
+        attester resource, and located computation are all present.
+        """
+        concept = self.read(concept_id)
+        fm = concept.frontmatter
+        if fm.get("type") != "Attested Computation":
+            raise ValueError(f"'{concept_id}' is not an Attested Computation")
+
+        runtime_value = fm.get("runtime")
+        runtime = (
+            runtime_value.strip()
+            if isinstance(runtime_value, str) and runtime_value.strip()
+            else None
+        )
+
+        raw_parameters = fm.get("parameters")
+        if isinstance(raw_parameters, dict):
+            parameter_values = [raw_parameters]
+        elif isinstance(raw_parameters, list):
+            parameter_values = raw_parameters
+        else:
+            parameter_values = []
+        parameters: list[dict[str, Any]] = []
+        for value in parameter_values:
+            if not isinstance(value, dict):
+                continue
+            if not all(
+                isinstance(value.get(key), str) and value[key].strip()
+                for key in ("name", "type")
+            ):
+                continue
+            parameter = dict(value)
+            required = parameter.get("required")
+            if required is None or required == "" or required == []:
+                parameter["required"] = False
+            elif not isinstance(required, bool):
+                # Preserve the producer's value; check_file reports the
+                # contract warning rather than rejecting the bundle.
+                pass
+            parameters.append(parameter)
+
+        executor_value = fm.get("executor")
+        executor = executor_value if isinstance(executor_value, dict) else None
+        attester_value = fm.get("attester")
+        attester = attester_value if isinstance(attester_value, dict) else None
+        has_attester = (
+            attester is not None
+            and isinstance(attester.get("resource"), str)
+            and bool(attester["resource"].strip())
+        )
+
+        text: str | None = None
+        path: str | None = None
+        warnings = check_file(f"{concept.id}.md", concept.raw).warnings
+        raw_computation = fm.get("computation")
+        path_present = (
+            raw_computation is not None
+            and raw_computation != ""
+            and raw_computation != []
+        )
+        if path_present:
+            if not isinstance(raw_computation, str) or not raw_computation.strip():
+                warnings.append(
+                    "computation must be a non-empty path string to locate a file"
+                )
+            else:
+                if is_outside_bundle(f"{concept.id}.md", raw_computation):
+                    raise ValueError(
+                        f"computation path '{raw_computation}' is outside the bundle"
+                    )
+                path = self._resolve_ref(
+                    f"{concept.id}.md", raw_computation, path_field=True
+                )
+                if path is not None and any(
+                    part.startswith(".") for part in PurePosixPath(path).parts
+                ):
+                    warnings.append(
+                        "computation path names a dot-path, which is ignored"
+                    )
+                    path = None
+                if path is None:
+                    warnings.append(
+                        "computation path does not resolve to a local bundle file"
+                    )
+                else:
+                    computation_file = self.path / path
+                    try:
+                        resolved_file = computation_file.resolve()
+                        resolved_file.relative_to(self.path.resolve())
+                    except ValueError:
+                        raise ValueError(
+                            f"computation path '{raw_computation}' "
+                            "is outside the bundle"
+                        ) from None
+                    except (OSError, RuntimeError) as exc:
+                        warnings.append(f"computation file cannot be resolved: {exc}")
+                    else:
+                        if not computation_file.is_file():
+                            warnings.append(f"computation file not found: {path}")
+                        else:
+                            try:
+                                text = computation_file.read_text(encoding="utf-8")
+                            except (OSError, UnicodeDecodeError) as exc:
+                                warnings.append(
+                                    f"computation file is unreadable: {exc}"
+                                )
+        else:
+            section = _section_lines(concept.body, "Computation")
+            text = _first_fenced_block(section) if section is not None else None
+
+        if text is None:
+            warnings.append("computation was not found")
+        return Computation(
+            concept_id=concept.id,
+            runtime=runtime,
+            parameters=parameters,
+            text=text,
+            path=path,
+            executor=executor,
+            attester=attester,
+            attestable=runtime is not None and has_attester and text is not None,
+            warnings=warnings,
+        )
+
     def _exists_in_bundle(self, resolved: str) -> bool:
         """Whether a resolved bundle-relative path names a file in the bundle."""
         if any(part.startswith(".") for part in PurePosixPath(resolved).parts):
@@ -1566,6 +1738,11 @@ def show_concept(
         FileNotFoundError: If concept file does not exist.
     """
     return Bundle.open(bundle_dir).read(concept_id, section=section, now=now)
+
+
+def computation(bundle_dir: str | Path, concept_id: str) -> Computation:
+    """Locate a computation without running it; see ``Bundle.computation``."""
+    return Bundle.open(bundle_dir).computation(concept_id)
 
 
 def _render_concept(frontmatter: dict[str, Any], body: str) -> str:

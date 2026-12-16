@@ -587,6 +587,73 @@ def _check_root_index_frontmatter(
     return errors, warnings
 
 
+def _check_attested_computation_frontmatter(fm: dict[str, Any]) -> list[str]:
+    """Warnings for an Attested Computation contract (§10.2)."""
+    warnings: list[str] = []
+
+    def nonempty_string(value: Any) -> bool:
+        return isinstance(value, str) and bool(value.strip())
+
+    if not nonempty_string(fm.get("runtime")):
+        warnings.append(
+            "Attested Computation requires a non-empty string 'runtime' (§10.2)"
+        )
+
+    parameters = fm.get("parameters")
+    if parameters is not None and parameters != "" and parameters != []:
+        if isinstance(parameters, dict):
+            entries = [parameters]
+        elif isinstance(parameters, list):
+            entries = parameters
+        else:
+            warnings.append(
+                "Attested Computation 'parameters' must be a mapping or list (§10.2)"
+            )
+            entries = []
+        for index, entry in enumerate(entries):
+            label = f"Attested Computation parameters[{index}]"
+            if not isinstance(entry, dict):
+                warnings.append(f"{label} must be a mapping (§10.2)")
+                continue
+            for key in ("name", "type"):
+                if not nonempty_string(entry.get(key)):
+                    warnings.append(
+                        f"{label} requires a non-empty string '{key}' (§10.2)"
+                    )
+            required = entry.get("required")
+            if required is not None and required != "" and required != []:
+                if not isinstance(required, bool):
+                    warnings.append(f"{label} 'required' must be a boolean (§10.2)")
+
+    for family in ("executor", "attester"):
+        value = fm.get(family)
+        if value is None or value == "" or value == []:
+            continue
+        if not isinstance(value, dict):
+            warnings.append(
+                f"Attested Computation '{family}' must be a mapping (§10.2)"
+            )
+            continue
+        if not nonempty_string(value.get("resource")):
+            warnings.append(
+                f"Attested Computation '{family}.resource' must be a "
+                "non-empty string (§10.2)"
+            )
+        if family == "executor":
+            receipt = value.get("receipt")
+            if receipt is not None and receipt != "" and receipt != []:
+                receipt_values = [receipt] if isinstance(receipt, str) else receipt
+                if not isinstance(receipt_values, list) or any(
+                    not nonempty_string(item) for item in receipt_values
+                ):
+                    warnings.append(
+                        "Attested Computation 'executor.receipt' must be a "
+                        "string or list of non-empty strings (§10.2)"
+                    )
+
+    return warnings
+
+
 @dataclass
 class FileCheck:
     """Result of checking one bundle file against OKF v0.3."""
@@ -637,6 +704,8 @@ def check_file(rel: str, text: str) -> FileCheck:
             check.warnings.append("not a concept (no non-empty `type`)")
         else:
             check.is_concept = True
+            if type_value == "Attested Computation":
+                check.warnings.extend(_check_attested_computation_frontmatter(fm))
 
     return check
 

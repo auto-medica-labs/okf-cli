@@ -125,14 +125,20 @@ Tests: new `tests/test_core.py` trust/timestamp cases; `tests/test_api.py`; `tes
 
 ### P3 — Attested computations (§10)
 
-- [ ] Recognize `type: Attested Computation`; validate the contract shape: `runtime` (required for this type), `parameters[]` entries require `name` + `type`, `required` defaults false; `executor`/`attester` shapes.
-- [ ] Implement the §10.3 computation locator:
+**Status: complete.** Attested Computation contracts now produce non-blocking
+validation warnings for malformed fields. `Bundle.computation()` locates
+inline or bundle-local code, refuses paths that escape the root, and reports
+attestability without executing code. Full suite: 314 passed; `ruff check` and
+`ruff format --check` clean.
+
+- [x] Recognize `type: Attested Computation`; validate the contract shape: `runtime` (required for this type), `parameters[]` entries require `name` + `type`, `required` defaults false; `executor`/`attester` shapes.
+- [x] Implement the §10.3 computation locator:
   1. `computation` path present → that file (must exist and be inside the bundle);
   2. else first fenced code block under the `# Computation` section at any ATX level;
   3. else "missing".
-- [ ] `api.Bundle.computation(concept_id) -> Computation` exposing `runtime`, `parameters`, `text`/path, `executor`, `attester`, and `attestable: bool` (`runtime` and `attester` present, computation found).
-- [ ] Do **not** execute or attest. Only locate and report; never label a value "attested" without `runtime` + `attester` (§10.2).
-- [ ] `bundled`/`list`/`read` keep working for concepts that merely link to a computation.
+- [x] `api.Bundle.computation(concept_id) -> Computation` exposing `runtime`, `parameters`, `text`/path, `executor`, `attester`, and `attestable: bool` (`runtime` and `attester` present, computation found).
+- [x] Do **not** execute or attest. Only locate and report; never label a value "attested" without `runtime` + `attester` (§10.2).
+- [x] `bundled`/`list`/`read` keep working for concepts that merely link to a computation.
 
 Acceptance:
 

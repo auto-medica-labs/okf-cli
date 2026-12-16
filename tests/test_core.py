@@ -11,6 +11,7 @@ from okf.core import (
     allows_root_fallback,
     build_frontmatter,
     check_conformance,
+    check_file,
     freshness,
     is_outside_bundle,
     iter_path_fields,
@@ -370,6 +371,24 @@ def test_check_conformance_reports_non_utf8_files(tmp_path: Path):
 
     assert warnings == []
     assert errors == ["bad.md: file is not valid UTF-8"]
+
+
+def test_check_conformance_warns_on_invalid_attested_computation_contract():
+    text = (
+        "---\ntype: Attested Computation\n"
+        "parameters:\n  - {type: string}\n  - {name: year}\n"
+        "executor: invalid\nattester: {resource: ''}\n---\n\nBody."
+    )
+
+    check = check_file("computation.md", text)
+
+    assert check.errors == []
+    assert check.is_concept is True
+    assert any("requires a non-empty string 'runtime'" in w for w in check.warnings)
+    assert any("parameters[0] requires" in w for w in check.warnings)
+    assert any("parameters[1] requires" in w for w in check.warnings)
+    assert any("'executor' must be a mapping" in w for w in check.warnings)
+    assert any("'attester.resource'" in w for w in check.warnings)
 
 
 # --- parse_md_with_frontmatter ---

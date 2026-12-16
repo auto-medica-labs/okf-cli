@@ -1989,6 +1989,161 @@ class TestTrustFreshnessLifecycle:
         }
 
 
+class TestComputation:
+    def test_locates_first_fenced_block_in_computation_section(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "computations/revenue.md": (
+                    "---\ntype: Attested Computation\nruntime: bigquery\n"
+                    "parameters: {name: year, type: integer}\n"
+                    "attester: {resource: /references/check.py}\n---\n"
+                    "\n### Computation\n\n"
+                    "```sql\nSELECT @year\n```\n\n"
+                    "```sql\nSELECT ignored\n```\n\n"
+                    "### Notes\n\nNot code.\n"
+                ),
+            },
+        )
+
+        result = Bundle.open(d).computation("computations/revenue")
+
+        assert result.concept_id == "computations/revenue"
+        assert result.runtime == "bigquery"
+        assert result.parameters == [
+            {"name": "year", "type": "integer", "required": False}
+        ]
+        assert result.text == "SELECT @year"
+        assert result.path is None
+        assert result.attestable is True
+
+    def test_computation_file_is_resolved_and_read_inside_bundle(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "computations/revenue.md": (
+                    "---\ntype: Attested Computation\nruntime: bigquery\n"
+                    "computation: /references/query.sql\n"
+                    "attester: {resource: /references/check.py}\n---\n"
+                    "\n# Computation\n\n```sql\nignored inline code\n```\n"
+                ),
+                "references/query.sql": "SELECT 123;\n",
+            },
+        )
+
+        result = Bundle.open(d).computation("computations/revenue")
+
+        assert result.path == "references/query.sql"
+        assert result.text == "SELECT 123;\n"
+        assert result.attestable is True
+
+    def test_missing_computation_file_does_not_fall_back_inline(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "computation.md": (
+                    "---\ntype: Attested Computation\nruntime: sql\n"
+                    "computation: /missing/query.sql\n"
+                    "attester: {resource: /check.py}\n---\n"
+                    "\n# Computation\n\n```sql\nSELECT 1\n```\n"
+                ),
+            },
+        )
+
+        result = Bundle.open(d).computation("computation")
+
+        assert result.path == "missing/query.sql"
+        assert result.text is None
+        assert result.attestable is False
+        assert any(
+            "computation file not found" in warning for warning in result.warnings
+        )
+
+    @pytest.mark.parametrize(
+        "frontmatter",
+        [
+            "runtime: sql\n",
+            "attester: {resource: /check.py}\n",
+        ],
+    )
+    def test_missing_runtime_or_attester_is_not_attestable(
+        self, tmp_path: Path, frontmatter: str
+    ):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "computation.md": (
+                    "---\ntype: Attested Computation\n"
+                    f"{frontmatter}"
+                    "---\n\n# Computation\n\n```sql\nSELECT 1\n```\n"
+                ),
+            },
+        )
+
+        result = Bundle.open(d).computation("computation")
+
+        assert result.text == "SELECT 1"
+        assert result.attestable is False
+
+    def test_invalid_parameters_warn_but_do_not_reject_bundle(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "computation.md": (
+                    "---\ntype: Attested Computation\nruntime: sql\n"
+                    "parameters:\n  - {type: string}\n  - {name: year}\n"
+                    "attester: {resource: /check.py}\n---\n"
+                    "\n# Computation\n\n```sql\nSELECT 1\n```\n"
+                ),
+            },
+        )
+
+        report = validate(d)
+        result = Bundle.open(d).computation("computation")
+
+        assert report.errors == []
+        assert any("parameters[0] requires" in w for w in report.warnings)
+        assert any("parameters[1] requires" in w for w in report.warnings)
+        assert result.parameters == []
+        assert result.attestable is True
+
+    @pytest.mark.parametrize(
+        "computation_path", ["../../outside.sql", "/references/escape.sql"]
+    )
+    def test_refuses_computation_outside_bundle(
+        self, tmp_path: Path, computation_path: str
+    ):
+        d = tmp_path / "kb"
+        outside = tmp_path / "outside.sql"
+        outside.write_text("SELECT private;\n", encoding="utf-8")
+        files = {
+            "computations/query.md": (
+                "---\ntype: Attested Computation\nruntime: sql\n"
+                f"computation: {computation_path}\n---\n\nBody.\n"
+            ),
+        }
+        _write(d, files)
+        if computation_path == "/references/escape.sql":
+            link = d / "references" / "escape.sql"
+            link.parent.mkdir(parents=True)
+            link.symlink_to(outside)
+
+        with pytest.raises(ValueError, match="outside the bundle"):
+            Bundle.open(d).computation("computations/query")
+
+    def test_rejects_non_attested_computation_concept(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(d, {"metric.md": "---\ntype: Metric\n---\n\nBody.\n"})
+
+        with pytest.raises(ValueError, match="not an Attested Computation"):
+            Bundle.open(d).computation("metric")
+
+
 class TestSearch:
     def test_ranks_by_matching_words(self, tmp_path: Path):
         bundle = Bundle.open(_sample(tmp_path))
