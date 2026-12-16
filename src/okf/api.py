@@ -20,6 +20,7 @@ from okf.core import (
     RESERVED,
     SPEC_RESERVED,
     DuplicateFrontmatterKeyError,
+    _dump_yaml,
     allows_root_fallback,
     build_frontmatter,
     check_conformance,
@@ -221,14 +222,7 @@ def _root_frontmatter_block(existing: dict[str, Any] | None) -> str:
     for key, value in (existing or {}).items():
         if key == "okf_version":
             continue
-        lines.append(
-            yaml.safe_dump(
-                {key: value},
-                sort_keys=False,
-                default_flow_style=False,
-                allow_unicode=True,
-            ).rstrip("\n")
-        )
+        lines.append(_dump_yaml({key: value}).rstrip("\n"))
     lines.append("---")
     return "\n".join(lines)
 
@@ -766,8 +760,8 @@ def reindex(bundle_dir: str | Path) -> BundleResult:
 
 # Field relevance for search; unlisted frontmatter keys weigh 1.
 _SEARCH_KEY_WEIGHTS = {"title": 3, "tags": 2, "description": 2}
-# Keys treated as provenance or lifecycle, not content; never matched by
-# search. ``status`` and ``tags`` intentionally stay searchable.
+# Provenance and lifecycle metadata excluded from text search. ``status`` and
+# ``tags`` intentionally remain searchable.
 _PROVENANCE_KEYS = frozenset(
     {
         "generated",
@@ -1180,7 +1174,9 @@ class Bundle:
         Each word of ``query`` is matched case-insensitively as a substring
         of the ID, type, title, description, tags and every other
         frontmatter value (nested values included; dates and numbers are
-        matched as their text; provenance and lifecycle keys are skipped).
+        matched as their text; provenance metadata and the lifecycle fields
+        ``stale_after`` and ``superseded_by`` are skipped, while ``status``
+        remains searchable).
         Results rank by how many words they match, then by field weight
         (ID and title weigh more than tags and description, which weigh
         more than other keys); a field equal to the whole query earns a

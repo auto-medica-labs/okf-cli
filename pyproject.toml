@@ -26,7 +26,12 @@ build-backend = "hatchling.build"
 packages = ["src/okf"]
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.14", "fastmcp>=4.1.4,<5"]
+dev = [
+    "pytest>=8",
+    "ruff>=0.14",
+    "fastmcp>=4.1.4,<5",
+    "hypothesis>=6.130,<6.131",
+]
 
 [tool.ruff]
 line-length = 88

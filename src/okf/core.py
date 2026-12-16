@@ -143,6 +143,23 @@ _OKFLoader.add_constructor(_YAML_INT_TAG, _construct_yaml12_int)
 _OKFLoader.add_constructor(_YAML_FLOAT_TAG, _construct_yaml12_float)
 
 
+class _OKFDumper(yaml.SafeDumper):
+    """Safe dumper whose implicit scalar rules match the YAML 1.2 loader."""
+
+    yaml_implicit_resolvers = _OKFLoader.yaml_implicit_resolvers
+
+
+def _dump_yaml(data: Any) -> str:
+    """Serialize YAML using the same scalar schema as the OKF frontmatter loader."""
+    return yaml.dump(
+        data,
+        Dumper=_OKFDumper,
+        sort_keys=False,
+        default_flow_style=False,
+        allow_unicode=True,
+    )
+
+
 def yaml_val(v: str) -> str:
     """Format a string value as valid YAML via JSON encoding."""
     return json.dumps(v, ensure_ascii=True)
@@ -173,12 +190,7 @@ def build_frontmatter(
             continue
         data[key] = value
 
-    yaml_text = yaml.safe_dump(
-        data,
-        sort_keys=False,
-        default_flow_style=False,
-        allow_unicode=True,
-    ).rstrip("\n")
+    yaml_text = _dump_yaml(data).rstrip("\n")
     return f"---\n{yaml_text}\n---"
 
 
@@ -469,8 +481,8 @@ def dump_frontmatter(data: dict[str, Any]) -> str:
     """Serialize a frontmatter mapping as a ``---`` delimited YAML block.
 
     ``type``, ``title`` and ``description`` are emitted first, in that order,
-    when present; all remaining keys keep the order of ``data``. Anything
-    ``yaml.safe_dump`` cannot represent raises, which callers may use for
+    when present; all remaining keys keep the order of ``data``. Values the
+    safe YAML dumper cannot represent raise, which callers may use for
     validation.
     """
     ordered: dict[str, Any] = {}
@@ -480,12 +492,7 @@ def dump_frontmatter(data: dict[str, Any]) -> str:
     for key, value in data.items():
         if key not in ordered:
             ordered[key] = value
-    yaml_text = yaml.safe_dump(
-        ordered,
-        sort_keys=False,
-        default_flow_style=False,
-        allow_unicode=True,
-    ).rstrip("\n")
+    yaml_text = _dump_yaml(ordered).rstrip("\n")
     return f"---\n{yaml_text}\n---"
 
 
@@ -627,13 +634,25 @@ def iter_path_fields(
 
 
 def parse_okf_version(value: Any) -> tuple[int, int] | None:
-    """Parse an ``okf_version`` value, or return ``None`` when malformed."""
+    """Parse an ``okf_version`` value, or return ``None`` when malformed.
+
+    Parse long decimal components in chunks so Python's configurable limit on
+    converting a whole string to ``int`` cannot make bundle validation fail.
+    """
     if not isinstance(value, str):
         return None
     match = re.fullmatch(r"(\d+)\.(\d+)", value.strip())
     if match is None:
         return None
-    return int(match.group(1)), int(match.group(2))
+
+    def decimal(component: str) -> int:
+        result = 0
+        for start in range(0, len(component), 1000):
+            chunk = component[start : start + 1000]
+            result = result * (10 ** len(chunk)) + int(chunk)
+        return result
+
+    return decimal(match.group(1)), decimal(match.group(2))
 
 
 def allows_root_fallback(version: tuple[int, int] | None) -> bool:

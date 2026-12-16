@@ -10,7 +10,7 @@
   - `TestValidate` — conformance checks via `api.validate()`, all §11 rule variants
   - `TestReindex` — index rebuild via `api.reindex()`: stale root/subdir indexes emptied and reported, new subdirs, idempotence, `okf_version` retention, non-conformant rejection
   - `TestBundleOpen` — `Bundle.open`, ordering parity with `list_*`, conformance gating, empty bundles; `refresh()` detects added/changed/removed files, a failed refresh keeps the previous state
-  - `TestSearch` — word matching and ranking, Thai and symbol text, date/number scalar match, provenance/lifecycle keys excluded, case-insensitive `type_` and `filters`, limit
+  - `TestSearch` — word matching and ranking, Thai and symbol text, date/number scalar match, provenance plus `stale_after`/`superseded_by` excluded (`status` remains searchable), case-insensitive `type_` and `filters`, limit
   - `TestShowConcept` — concept lookup, conformance gating, path traversal protection, and rejection of non-concepts/dot-path files
   - `TestReadSection` — section extraction (nested headings kept, headings in code fences ignored, missing-section error), link-style IDs, unsafe/reserved IDs
   - `TestReadLinks` — resolved body links and §6.2 path-field edges, percent-decoding, dedup, `exists`, reserved/outside targets omitted, links scoped to the returned section, and §12.1 root fallback only for path fields in unversioned/older bundles
@@ -95,6 +95,9 @@ uv run pytest -q
   freshness, and computation attestability signals.
 - Trust tiers use only verification events current relative to `generated.at`;
   malformed freshness is never reported as fresh.
+- Property-based core invariants run in `tests/test_core_properties.py`:
+  supported frontmatter round-trips, URI resolution stays within the bundle,
+  and very large version components do not crash validation.
 - Attested Computation contracts warn rather than reject for malformed
   parameters and never execute located code.
 - `list`/`read` hard failure on non-conformant bundles.

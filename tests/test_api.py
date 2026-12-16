@@ -1390,6 +1390,20 @@ class TestValidate:
         assert any("newer than supported 0.3" in warning for warning in result.warnings)
         assert Bundle.open(d).ids() == ["tables/a"]
 
+    def test_oversized_root_index_version_component_does_not_crash(
+        self, tmp_path: Path
+    ):
+        d = tmp_path / "bundle"
+        d.mkdir()
+        _write(d, {"tables/a.md": "---\ntype: ref\n---\n\nBody."})
+        version = f"{'9' * 5000}.0"
+        (d / "index.md").write_text(f"---\nokf_version: '{version}'\n---\n\n# Contents")
+
+        result = validate(d)
+
+        assert result.ok
+        assert any("newer than supported 0.3" in warning for warning in result.warnings)
+
     def test_root_index_md_bundle_metadata_ok(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()

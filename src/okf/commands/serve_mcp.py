@@ -78,7 +78,9 @@ def _create_server(
 
         Each word in `query` is matched case-insensitively as a substring of
         the ID and of every frontmatter string value (dates and numbers are
-        matched as their text; provenance and lifecycle keys are ignored).
+        matched as their text). Provenance metadata and lifecycle fields
+        `stale_after` and `superseded_by` are ignored; `status` remains
+        searchable.
         Concepts matching more words rank higher, then by field weight (ID
         and title > tags and description > other keys). `type` keeps only
         concepts of that type (case-insensitive). `filters` maps top-level
