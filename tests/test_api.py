@@ -2377,6 +2377,30 @@ class TestReadLinks:
             }
         ]
 
+    def test_titled_and_reference_links_are_found_but_code_links_are_ignored(
+        self, tmp_path: Path
+    ):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "a/x.md": (
+                    "---\ntype: T\n---\n\n"
+                    '[title](y.md "Y") and [reference][target].\n\n'
+                    "[target]: z.md\n\n"
+                    "```md\n[code](missing.md)\n```\n"
+                ),
+                "a/y.md": "---\ntype: T\n---\n\nY.\n",
+                "a/z.md": "---\ntype: T\n---\n\nZ.\n",
+            },
+        )
+        bundle = Bundle.open(d)
+
+        assert bundle.read("a/x").links == [
+            {"target": "y.md", "id": "a/y", "exists": True, "kind": "link"},
+            {"target": "z.md", "id": "a/z", "exists": True, "kind": "link"},
+        ]
+
     def test_path_fields_add_graph_edges(self, tmp_path: Path):
         d = tmp_path / "kb"
         _write(

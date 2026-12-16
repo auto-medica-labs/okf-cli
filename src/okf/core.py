@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import unquote
 
 import yaml
+from markdown_it import MarkdownIt
 from rich.console import Console
 
 console = Console()
@@ -27,10 +28,10 @@ _ROOT_INDEX_STRING_KEYS = ("okf_version", "title", "description", "license")
 _VERSION_RE = re.compile(r"^\d+\.\d+$")
 _YAML_BOOL_TAG = "tag:yaml.org,2002:bool"
 _ATX_HEADING_RE = re.compile(r"^[ ]{0,3}#{1,6}[ \t]+(.+?)\s*#*[ \t]*$")
-_MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\([^)]+\)")
 _DATE_HEADING_CANDIDATE_RE = re.compile(
     r"^\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}(?:[ \t].*)?$"
 )
+_COMMONMARK = MarkdownIt("commonmark")
 
 
 class DuplicateFrontmatterKeyError(ValueError):
@@ -225,6 +226,49 @@ def _body_without_frontmatter(text: str) -> str:
     return "".join(lines[closing + 1 :]).lstrip("\r\n")
 
 
+def _is_link_open(token: Any) -> bool:
+    """Whether a CommonMark inline token is a Markdown link, not an autolink."""
+    return token.type == "link_open" and token.markup != "autolink"
+
+
+def iter_markdown_links(text: str) -> Iterator[str]:
+    """Yield inline and reference-style CommonMark link destinations.
+
+    Images and links inside code are not links here. Autolinks are excluded:
+    OKF §6.1 defines body links as inline or reference-style Markdown links.
+    """
+    for token in _COMMONMARK.parse(text):
+        if token.type != "inline":
+            continue
+        for child in token.children or []:
+            if not _is_link_open(child):
+                continue
+            target = child.attrGet("href")
+            if isinstance(target, str):
+                yield target
+
+
+def _index_entry_lines(text: str) -> set[int]:
+    """Zero-based lines inside list entries that contain a Markdown link."""
+    entry_lines: set[int] = set()
+    list_items: list[tuple[int, int, bool]] = []
+    for token in _COMMONMARK.parse(text):
+        if token.type == "list_item_open" and token.map is not None:
+            list_items.append((token.map[0], token.map[1], False))
+        elif token.type == "list_item_close" and list_items:
+            start, end, has_link = list_items.pop()
+            if has_link:
+                entry_lines.update(range(start, end))
+        elif (
+            token.type == "inline"
+            and list_items
+            and any(_is_link_open(child) for child in token.children or [])
+        ):
+            start, end, _has_link = list_items[-1]
+            list_items[-1] = (start, end, True)
+    return entry_lines
+
+
 def _atx_headings(text: str) -> Iterator[str]:
     """Yield ATX heading titles outside fenced code blocks."""
     fence: tuple[str, int] | None = None
@@ -253,13 +297,15 @@ def _atx_headings(text: str) -> Iterator[str]:
 
 def _check_index_body(rel: str, text: str) -> list[str]:
     """Warnings for index body lines that are not headings or link entries."""
+    body = _body_without_frontmatter(text)
+    entry_lines = _index_entry_lines(body)
     warnings: list[str] = []
-    for line_number, line in enumerate(_body_without_frontmatter(text).splitlines(), 1):
+    for line_number, line in enumerate(body.splitlines(), 1):
         stripped = line.strip()
         if (
             not stripped
             or _ATX_HEADING_RE.match(line)
-            or _MARKDOWN_LINK_RE.search(line)
+            or line_number - 1 in entry_lines
         ):
             continue
         warnings.append(
@@ -623,14 +669,19 @@ def trust_tier(fm: dict[str, Any], now: datetime | None = None) -> str:
 
     generated = fm.get("generated")
     generated_at: datetime | None = None
-    if isinstance(generated, dict):
+    if generated is not None and generated != "" and generated != []:
+        if not isinstance(generated, dict):
+            return "unverified"
         raw = generated.get("at")
-        if raw is not None and raw != "":
-            generated_at = parse_timestamp(raw)
-            if generated_at is None:
-                # A generated timestamp we cannot read leaves no event that
-                # can be proven current; stay at the safe, lower tier.
-                return "unverified"
+        if raw is None or raw == "":
+            # A present generated record without a usable timestamp gives no
+            # basis to prove that a verification event is current.
+            return "unverified"
+        generated_at = parse_timestamp(raw)
+        if generated_at is None:
+            # A generated timestamp we cannot read leaves no event that
+            # can be proven current; stay at the safe, lower tier.
+            return "unverified"
 
     current: list[str] = []
     for event in events:

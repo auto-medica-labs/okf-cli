@@ -61,6 +61,8 @@ Internal helpers (not public API): `_iter_links`, `_is_md_target`, `_declared_ve
   `frontmatter`, `is_concept`); non-concept `.md` files only warn.
 - `iter_concept_candidates(root)` — the one bundle scan: every `.md` file
   under the root, excluding dot-paths and symlinks that resolve outside it.
+- `iter_markdown_links(text)` — CommonMark inline and reference-style links;
+  links inside code and autolinks are ignored.
 - `build_frontmatter(type_, title, description, generated, extras)` — YAML
   frontmatter rendered with `yaml.safe_dump`; `extras` are producer-defined
   keys preserved from input frontmatter.

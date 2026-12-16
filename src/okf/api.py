@@ -29,6 +29,7 @@ from okf.core import (
     is_current_status,
     is_outside_bundle,
     iter_concept_candidates,
+    iter_markdown_links,
     iter_path_fields,
     lifecycle,
     parse_frontmatter,
@@ -39,9 +40,6 @@ from okf.core import (
     trust_tier,
     yaml_val,
 )
-
-_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
-
 
 # ---------------------------------------------------------------------------
 # Package version for provenance
@@ -115,9 +113,8 @@ class Computation:
 
 
 def _iter_links(text: str):
-    """Yield inline markdown link targets from body text."""
-    for m in _LINK_RE.finditer(text):
-        yield m.group(1).strip()
+    """Yield CommonMark inline and reference-style link targets."""
+    yield from iter_markdown_links(text)
 
 
 def _is_md_target(resolved: str) -> bool:

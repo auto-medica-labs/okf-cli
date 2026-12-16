@@ -441,6 +441,28 @@ def test_check_conformance_warns_on_unexpected_index_body(tmp_path: Path):
     ]
 
 
+def test_check_conformance_warns_on_prose_with_a_link_in_index(tmp_path: Path):
+    (tmp_path / "index.md").write_text(
+        "# Contents\n\nSee [orders](orders.md) for details.\n"
+    )
+
+    errors, warnings = check_conformance(tmp_path)
+
+    assert errors == []
+    assert warnings == [
+        "index.md: index.md line 3 contains content other than a link entry (§8)"
+    ]
+
+
+def test_check_conformance_accepts_link_list_entries_in_index(tmp_path: Path):
+    (tmp_path / "index.md").write_text(
+        "# Contents\n\n* [Orders](orders.md) - Orders table.\n"
+        "  Description continues on this line.\n"
+    )
+
+    assert check_conformance(tmp_path) == ([], [])
+
+
 def test_check_conformance_warns_on_malformed_log_date_heading(tmp_path: Path):
     (tmp_path / "log.md").write_text("# Update log\n\n## 2026/05/22\n* Changed.")
 
@@ -783,6 +805,28 @@ def test_trust_tier_without_generated_uses_any_valid_verification():
     )
     assert trust_tier({"verified": {"by": "human:", "at": "2026-06-26"}}) == (
         "machine-confirmed"
+    )
+
+
+def test_trust_tier_requires_timestamp_when_generated_is_present():
+    assert (
+        trust_tier(
+            {
+                "generated": {"by": "agent/tool"},
+                "verified": {"by": "human:alice", "at": "2026-06-26"},
+            }
+        )
+        == "unverified"
+    )
+    # Null has the same meaning as an absent key under §11.2.
+    assert (
+        trust_tier(
+            {
+                "generated": None,
+                "verified": {"by": "human:alice", "at": "2026-06-26"},
+            }
+        )
+        == "human-reviewed"
     )
 
 
