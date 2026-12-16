@@ -345,6 +345,22 @@ def test_parse_frontmatter_uses_yaml_12_core_scalars_and_keeps_timestamps():
     }
 
 
+def test_yaml_12_numbers_validate_underscore_placement():
+    text = (
+        "---\n"
+        "valid_int: 1_000\n"
+        "valid_float: 1_0.5\n"
+        "invalid_values: [1_, 1__2, 0x_, 0b_1, 1.2_, 1._2]\n"
+        "---\n"
+    )
+
+    assert parse_frontmatter(text) == {
+        "valid_int": 1000,
+        "valid_float": 10.5,
+        "invalid_values": ["1_", "1__2", "0x_", "0b_1", "1.2_", "1._2"],
+    }
+
+
 # --- check_conformance ---
 
 
@@ -868,3 +884,4 @@ def test_lifecycle_defaults_and_preserves_unknown_status():
         "/new.md",
     )
     assert lifecycle({"status": "weird", "superseded_by": 2}) == ("weird", None)
+    assert lifecycle({"status": " stable "}) == (" stable ", None)

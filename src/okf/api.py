@@ -606,13 +606,6 @@ def bundle(
                     continue
                 msg = f"{rel}: link '{raw_target}' points outside bundle"
             else:
-                if resolved not in bundle_targets:
-                    # §12.1: a plain-markdown source declares no okf_version,
-                    # so a path that misses from its own directory may be
-                    # tried from the bundle root.
-                    from_root = resolve_uri_ref("", raw_target)
-                    if from_root is not None and from_root in bundle_targets:
-                        continue
                 if resolved in bundle_targets:
                     continue
                 msg = (

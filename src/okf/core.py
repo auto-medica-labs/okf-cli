@@ -122,15 +122,18 @@ def _construct_yaml12_float(loader: _OKFLoader, node: yaml.Node) -> float:
 
 
 _OKF_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
+_OKF_DECIMAL_DIGITS = r"[0-9](?:_?[0-9])*"
 _OKF_INT_RE = re.compile(
-    r"^(?:[-+]?0|[-+]?[1-9][0-9_]*|[-+]?0b[0-1_]+|"
-    r"[-+]?0o[0-7_]+|[-+]?0x[0-9a-fA-F_]+)$"
+    r"^(?:[-+]?0|[-+]?[1-9](?:_?[0-9])*|"
+    r"[-+]?0b[0-1](?:_?[0-1])*|"
+    r"[-+]?0o[0-7](?:_?[0-7])*|"
+    r"[-+]?0x[0-9a-fA-F](?:_?[0-9a-fA-F])*)$"
 )
 _OKF_FLOAT_RE = re.compile(
-    r"^(?:[-+]?(?:[0-9][0-9_]*)\.[0-9_]*(?:[eE][-+]?[0-9]+)?|"
-    r"[-+]?\.[0-9][0-9_]*(?:[eE][-+]?[0-9]+)?|"
-    r"[-+]?[0-9][0-9_]*[eE][-+]?[0-9]+|"
-    r"[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$"
+    rf"^(?:[-+]?(?:{_OKF_DECIMAL_DIGITS}\.(?:{_OKF_DECIMAL_DIGITS})?|"
+    rf"\.{_OKF_DECIMAL_DIGITS})(?:[eE][-+]?{_OKF_DECIMAL_DIGITS})?|"
+    rf"[-+]?{_OKF_DECIMAL_DIGITS}[eE][-+]?{_OKF_DECIMAL_DIGITS}|"
+    r"[-+]?\.(?:inf|Inf|INF)|[-+]?\.(?:nan|NaN|NAN))$"
 )
 _OKFLoader.add_implicit_resolver(_YAML_BOOL_TAG, _OKF_BOOL_RE, list("tTfF"))
 _OKFLoader.add_implicit_resolver(_YAML_INT_TAG, _OKF_INT_RE, list("-+0123456789"))
@@ -793,7 +796,9 @@ def lifecycle(fm: dict[str, Any]) -> tuple[str, str | None]:
     if raw_status is None or raw_status == "" or raw_status == []:
         status = "stable"
     elif isinstance(raw_status, str):
-        status = raw_status.strip()
+        # Status values are an exact vocabulary; whitespace makes a value
+        # unknown and therefore not current.
+        status = raw_status
     else:
         status = str(raw_status)
 

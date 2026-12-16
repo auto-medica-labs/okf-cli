@@ -383,6 +383,27 @@ class TestBundle:
         assert result.files_written == 0
         assert any("strict link check failed" in e.lower() for e in result.errors)
 
+    def test_body_links_do_not_use_legacy_root_fallback(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        _write(
+            src,
+            {
+                "nested/a.md": "# A\n\n> Desc.\n\nSee [target](target.md).",
+                "target.md": "# Target\n\n> Desc.\n",
+            },
+        )
+
+        result = bundle(src, tmp_path / "out", strict=True)
+
+        assert result.files_written == 0
+        assert any(
+            "nested/a.md: link 'target.md' target 'nested/target.md' not found"
+            in warning
+            for warning in result.warnings
+        )
+        assert "strict link check failed" in result.errors
+
     def test_force_strict_failure_preserves_existing_output(self, tmp_path: Path):
         src = tmp_path / "src"
         dst = tmp_path / "out"
@@ -2044,6 +2065,21 @@ class TestTrustFreshnessLifecycle:
         assert list_details(d, include_frontmatter=True)[1]["frontmatter"] == {
             "type": "Metric"
         }
+
+    def test_whitespace_status_is_not_current(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "spaced.md": ('---\ntype: Metric\nstatus: " stable "\n---\n\nBody.\n'),
+            },
+        )
+
+        bundle = Bundle.open(d)
+
+        assert bundle.details()[0]["status"] == " stable "
+        assert bundle.search(current_only=True) == []
+        assert bundle.search(status="stable") == []
 
 
 class TestComputation:
