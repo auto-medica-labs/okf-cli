@@ -334,8 +334,8 @@ def test_parse_frontmatter_uses_yaml_12_core_scalars_and_keeps_timestamps():
 
     assert frontmatter == {
         "values": ["yes", "no", "on", "off", True, False],
-        "leading_zero": "012",
-        "binary": 3,
+        "leading_zero": 12,
+        "binary": "0b11",
         "octal": 10,
         "hex": 16,
         "decimal": 12,
@@ -346,20 +346,26 @@ def test_parse_frontmatter_uses_yaml_12_core_scalars_and_keeps_timestamps():
     }
 
 
-def test_yaml_12_numbers_validate_underscore_placement():
+def test_yaml_12_core_does_not_resolve_separators_or_signed_base_prefixes():
     text = (
         "---\n"
-        "valid_int: 1_000\n"
-        "valid_float: 1_0.5\n"
-        "invalid_values: [1_, 1__2, 0x_, 0b_1, 1.2_, 1._2]\n"
+        "strings: [1_000, 1_0.5, -0xA, +0o7, -.nan]\n"
+        "numbers: [-012, +012, 012.5, 012e2, !!float 12]\n"
         "---\n"
     )
 
     assert parse_frontmatter(text) == {
-        "valid_int": 1000,
-        "valid_float": 10.5,
-        "invalid_values": ["1_", "1__2", "0x_", "0b_1", "1.2_", "1._2"],
+        "strings": ["1_000", "1_0.5", "-0xA", "+0o7", "-.nan"],
+        "numbers": [-12, 12, 12.5, 1200.0, 12.0],
     }
+
+
+def test_numeric_type_with_leading_zero_is_not_a_concept():
+    result = check_file("concept.md", "---\ntype: 012\n---\n")
+
+    assert not result.is_concept
+    assert result.errors == []
+    assert result.frontmatter == {"type": 12}
 
 
 # --- check_conformance ---
@@ -498,15 +504,18 @@ def test_check_conformance_accepts_link_list_entries_in_index(tmp_path: Path):
     assert check_conformance(tmp_path) == ([], [])
 
 
-def test_check_conformance_warns_on_malformed_log_date_heading(tmp_path: Path):
-    (tmp_path / "log.md").write_text("# Update log\n\n## 2026/05/22\n* Changed.")
+@pytest.mark.parametrize("heading", ["## 2026/05/22", "2026/05/22\n----------"])
+def test_check_conformance_rejects_malformed_log_date_heading(
+    tmp_path: Path, heading: str
+):
+    (tmp_path / "log.md").write_text(f"# Update log\n\n{heading}\n\n* Changed.")
 
     errors, warnings = check_conformance(tmp_path)
 
-    assert errors == []
-    assert warnings == [
+    assert errors == [
         "log.md: log.md date heading '2026/05/22' must use YYYY-MM-DD (§9)"
     ]
+    assert warnings == []
 
 
 def test_check_conformance_ignores_dot_paths(tmp_path: Path):
@@ -702,6 +711,9 @@ def test_is_outside_bundle_distinguishes_external_from_escape():
     assert is_outside_bundle("a/b.md", "../../escape.md") is True
     assert is_outside_bundle("a/b.md", "https://example.com") is False
     assert is_outside_bundle("a/b.md", "c.md") is False
+    assert is_outside_bundle("a/b.md", "../") is False
+    assert is_outside_bundle("a.md", "./") is False
+    assert is_outside_bundle("a.md", "/") is False
 
 
 def test_resolve_path_field_resolves_paths():

@@ -99,7 +99,7 @@ Important behavior:
 - `reindex` rewrites every `index.md` from scratch: indexes whose concepts remain are regenerated, and indexes left behind by removed concepts or directories are **emptied in place** (never deleted) and listed in `result.warnings`.
 - It is conformance-gated: a non-conformant bundle raises `ValueError` rather than producing misleading indexes.
 - Hand-written content in `index.md` files is discarded; `bundle` never needs to rebuild them, because it either refuses an existing output dir or replaces it after a successful staged rebuild under `--force`.
-- It is idempotent, preserves bundle-root `okf_version`, and adds newly discovered subdirectories to the parent index.
+- It is idempotent, keeps the bundle-root frontmatter (including its version, if declared), and adds newly discovered subdirectories to the parent index.
 - `result.files_written` counts index files written (including emptied ones), not concepts.
 
 Source: `src/okf/api.py::reindex`, `src/okf/commands/reindex.py`, `tests/test_api.py::TestReindex`.

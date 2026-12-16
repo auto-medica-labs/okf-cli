@@ -19,8 +19,6 @@ from okf.core import (
     OKF_VERSION,
     RESERVED,
     SPEC_RESERVED,
-    DuplicateFrontmatterKeyError,
-    _dump_yaml,
     allows_root_fallback,
     build_frontmatter,
     check_conformance,
@@ -36,8 +34,10 @@ from okf.core import (
     parse_frontmatter,
     parse_md_with_frontmatter,
     parse_okf_version,
+    resolve_bundle_path,
     resolve_path_field,
     resolve_uri_ref,
+    split_frontmatter,
     trust_tier,
     yaml_val,
 )
@@ -123,20 +123,6 @@ def _is_md_target(resolved: str) -> bool:
     return resolved.lower().endswith(".md")
 
 
-def _declared_version(root: Path) -> tuple[int, int] | None:
-    """The ``okf_version`` declared by the bundle-root ``index.md``, if any."""
-    index_path = root / "index.md"
-    if not index_path.is_file():
-        return None
-    try:
-        frontmatter = parse_frontmatter(index_path.read_text(encoding="utf-8"))
-    except (DuplicateFrontmatterKeyError, OSError, UnicodeDecodeError):
-        return None
-    if frontmatter is None:
-        return None
-    return parse_okf_version(frontmatter.get("okf_version"))
-
-
 def _load_okfignore(src: Path) -> set[str]:
     """Load .okfignore entries as bundle-relative POSIX paths."""
     ignore_file = src / ".okfignore"
@@ -211,38 +197,8 @@ def _commit_staged_bundle(staged: Path, dst: Path) -> bool:
     return backup is not None
 
 
-def _root_frontmatter_block(existing: dict[str, Any] | None) -> str:
-    """Render bundle-root ``index.md`` frontmatter (§8.1).
-
-    Every existing key is kept except the keys this generator owns
-    (``okf_version``), so regeneration never drops ``title``,
-    ``description``, ``license``, or extension keys.
-    """
-    lines = ["---", f"okf_version: {yaml_val(OKF_VERSION)}"]
-    for key, value in (existing or {}).items():
-        if key == "okf_version":
-            continue
-        lines.append(_dump_yaml({key: value}).rstrip("\n"))
-    lines.append("---")
-    return "\n".join(lines)
-
-
-def _existing_root_frontmatter(root: Path) -> dict[str, Any]:
-    """Frontmatter of an existing bundle-root ``index.md``, minus owned keys."""
-    index_path = root / "index.md"
-    if not index_path.is_file():
-        return {}
-    try:
-        fm = parse_frontmatter(index_path.read_text(encoding="utf-8"))
-    except (DuplicateFrontmatterKeyError, OSError, UnicodeDecodeError):
-        return {}
-    return {key: value for key, value in (fm or {}).items() if key != "okf_version"}
-
-
 def _index_texts(
-    processed: list[tuple[Path, dict]],
-    *,
-    root_frontmatter: dict[str, Any] | None = None,
+    processed: list[tuple[Path, dict]], *, root_frontmatter: str = ""
 ) -> dict[Path, str]:
     """Render the index.md text of every directory that should have one.
 
@@ -270,9 +226,8 @@ def _index_texts(
     texts: dict[Path, str] = {}
     for dir_path in sorted(set(dir_files.keys()) | set(dir_subdirs.keys())):
         lines: list[str] = []
-        if dir_path == Path("."):
-            lines.append(_root_frontmatter_block(root_frontmatter))
-            lines.append("")
+        if dir_path == Path(".") and root_frontmatter:
+            lines.extend((root_frontmatter, ""))
 
         entries = dir_files.get(dir_path, [])
         subdirs = sorted(dir_subdirs.get(dir_path, set()))
@@ -299,20 +254,6 @@ def _index_texts(
     return texts
 
 
-def _empty_index_text(
-    dir_path: Path, root_frontmatter: dict[str, Any] | None = None
-) -> str:
-    """Minimal index content for a directory with nothing left to list.
-
-    A stale bundle-root index keeps its metadata (``title``,
-    ``description``, ``license``, extension keys) and declares the current
-    ``okf_version``; a stale subdirectory index becomes empty.
-    """
-    if dir_path == Path("."):
-        return f"{_root_frontmatter_block(root_frontmatter)}\n\n"
-    return ""
-
-
 def _generate_indexes(
     processed: list[tuple[Path, dict]], dst: Path, *, overwrite: bool = False
 ) -> tuple[int, list[Path]]:
@@ -327,13 +268,22 @@ def _generate_indexes(
     rewritten even where unchanged, and stale ones emptied. An existing
     bundle-root frontmatter is preserved (§8.1).
     """
-    root_frontmatter = _existing_root_frontmatter(dst)
+    root_abs = dst.resolve()
+    root_index = resolve_bundle_path(dst / "index.md", root_abs)
+    if root_index is not None and root_index.is_file():
+        root_frontmatter, _ = split_frontmatter(root_index.read_text(encoding="utf-8"))
+    elif overwrite:
+        # Reindex only rebuilds listings; it must not upgrade unversioned bundles.
+        root_frontmatter = ""
+    else:
+        root_frontmatter = f"---\nokf_version: {yaml_val(OKF_VERSION)}\n---"
+
     texts = _index_texts(processed, root_frontmatter=root_frontmatter)
     written = 0
     emptied: list[Path] = []
     for dir_path, text in texts.items():
-        index_path = dst / dir_path / "index.md"
-        if index_path.exists() and not overwrite:
+        index_path = resolve_bundle_path(dst / dir_path / "index.md", root_abs)
+        if index_path is None or (index_path.exists() and not overwrite):
             continue
         index_path.parent.mkdir(parents=True, exist_ok=True)
         index_path.write_text(text, encoding="utf-8")
@@ -343,14 +293,18 @@ def _generate_indexes(
         for index_path in iter_concept_candidates(dst):
             if index_path.name != "index.md":
                 continue
-            rel_dir = index_path.relative_to(dst).parent
-            dir_path = Path(".") if rel_dir == Path(".") else rel_dir
+            dir_path = index_path.relative_to(dst).parent
             if dir_path in texts:
                 continue
-            text = _empty_index_text(dir_path, root_frontmatter)
-            if index_path.read_text(encoding="utf-8") == text:
+            resolved = resolve_bundle_path(index_path, root_abs)
+            if resolved is None:
                 continue
-            index_path.write_text(text, encoding="utf-8")
+            text = ""
+            if dir_path == Path(".") and root_frontmatter:
+                text = f"{root_frontmatter}\n\n"
+            if resolved.read_text(encoding="utf-8") == text:
+                continue
+            resolved.write_text(text, encoding="utf-8")
             emptied.append(index_path)
             written += 1
 
@@ -720,7 +674,7 @@ def reindex(bundle_dir: str | Path) -> BundleResult:
     Index files are never deleted; a bundle-root index keeps its metadata
     (``okf_version``, ``title``, ``description``, ``license``, extension
     keys) per §8.1. Hand-written listing content in index.md files is
-    discarded.
+    discarded. An unversioned bundle remains unversioned after reindexing.
 
     Args:
         bundle_dir: Path to an OKF bundle directory.
@@ -846,26 +800,6 @@ def _entry(concept_id: str, frontmatter: dict[str, Any]) -> dict[str, str]:
         "title": str(frontmatter.get("title", "")),
         "description": str(frontmatter.get("description", "")),
     }
-
-
-def _split_frontmatter(raw: str) -> str:
-    """Return the markdown after the frontmatter block, or all of it."""
-    lines = raw.splitlines(keepends=True)
-    if not lines:
-        return raw
-
-    def delimiter(line: str) -> str:
-        if line.endswith("\r\n"):
-            return line[:-2]
-        if line.endswith(("\r", "\n")):
-            return line[:-1]
-        return line
-
-    if delimiter(lines[0]) == "---":
-        for index in range(1, len(lines)):
-            if delimiter(lines[index]) == "---":
-                return "".join(lines[index + 1 :]).lstrip("\r\n")
-    return raw
 
 
 def _scan_headings(lines: list[str]) -> list[tuple[int, int, str]]:
@@ -1007,7 +941,6 @@ class Bundle:
         """
         found: dict[str, _ConceptRecord] = {}
         scan_errors: list[str] = []
-        root_fallback = allows_root_fallback(_declared_version(self.path))
         try:
             candidates = list(iter_concept_candidates(self.path))
         except OSError as exc:
@@ -1037,6 +970,11 @@ class Bundle:
         if errors:
             raise ValueError("not an OKF-conformant bundle:\n" + "\n".join(errors))
 
+        index = found.get("index.md")
+        version = (
+            parse_okf_version(index.frontmatter.get("okf_version")) if index else None
+        )
+        root_fallback = allows_root_fallback(version)
         changed = (
             set(found) != set(self._records)
             or any(found[rel] is not self._records[rel] for rel in found)
@@ -1288,7 +1226,7 @@ class Bundle:
 
         raw = path.read_text(encoding="utf-8")
         fm = parse_frontmatter(raw) or {}
-        body = _split_frontmatter(raw)
+        _, body = split_frontmatter(raw)
         if section is not None:
             part = _section_lines(body, section)
             if part is None:
@@ -1450,7 +1388,9 @@ class Bundle:
                                     f"computation file is unreadable: {exc}"
                                 )
         else:
-            section = _section_lines(concept.body, "Computation")
+            # A section read limits the returned body, not the computation locator.
+            _, full_body = split_frontmatter(concept.raw)
+            section = _section_lines(full_body, "Computation")
             text = _first_fenced_block(section) if section is not None else None
 
         if text is None:
@@ -1625,8 +1565,8 @@ class Bundle:
                 raise FileNotFoundError(f"'{rel}' is a concept, not a directory")
             raise FileNotFoundError(f"Directory '{directory}' not found in the bundle")
 
-        index_file = target / "index.md"
-        if index_file.is_file():
+        index_file = resolve_bundle_path(target / "index.md", self.path.resolve())
+        if index_file is not None and index_file.is_file():
             return index_file.read_text(encoding="utf-8")
 
         processed = [

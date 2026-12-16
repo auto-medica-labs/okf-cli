@@ -467,6 +467,22 @@ class TestBundle:
         assert result.errors == []
         assert not (dst / "AGENTS.md").exists()
 
+    def test_strict_allows_links_to_bundle_root_directory(self, tmp_path: Path):
+        src = tmp_path / "src"
+        _write(
+            src,
+            {
+                "root.md": "[Root](/) and [here](./).\n",
+                "nested/child.md": "[Parent](../).\n",
+            },
+        )
+
+        result = bundle(src, tmp_path / "out", strict=True)
+
+        assert result.errors == []
+        assert result.warnings == []
+        assert result.files_written == 2
+
     def test_agents_md(self, tmp_path: Path):
         src = tmp_path / "src"
         dst = tmp_path / "my-kb"
@@ -1585,6 +1601,64 @@ class TestReindex:
 
         assert _read_frontmatter(dst / "index.md") == {"okf_version": "0.3"}
 
+    @pytest.mark.parametrize(
+        "root_block",
+        [
+            '---\nokf_version: "0.2"  # version of the authored files\n---\n',
+            "---\ntitle: Unversioned bundle\n---\n",
+            None,
+        ],
+    )
+    def test_preserves_legacy_path_resolution(self, tmp_path: Path, root_block):
+        _write(
+            tmp_path,
+            {
+                "nested/note.md": "---\ntype: T\nresource: target.md\n---\n",
+                "target.md": "---\ntype: T\n---\n",
+            },
+        )
+        index = tmp_path / "index.md"
+        if root_block is not None:
+            index.write_text(root_block + "\n# Contents\n")
+        before = Bundle.open(tmp_path).read("nested/note").links
+        assert before[0]["exists"] is True
+
+        reindex(tmp_path)
+
+        if root_block is None:
+            assert not index.read_text().startswith("---")
+        else:
+            assert index.read_text().startswith(root_block)
+        assert Bundle.open(tmp_path).read("nested/note").links == before
+
+    def test_ignores_outside_index_symlinks(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "nested/note.md": "---\ntype: T\nresource: target.md\n---\n",
+                "target.md": "---\ntype: T\n---\n",
+            },
+        )
+        outside_root = tmp_path / "outside.md"
+        outside_root_text = '---\nokf_version: "0.3"\n---\n\n# Outside root index\n'
+        outside_root.write_text(outside_root_text)
+        outside_nested = tmp_path / "other.md"
+        outside_nested.write_text("# Outside nested index\n")
+        (d / "index.md").symlink_to(outside_root)
+        (d / "nested/index.md").symlink_to(outside_nested)
+
+        loaded = Bundle.open(d)
+        assert loaded.read("nested/note").links[0]["exists"] is True
+        assert "Outside" not in loaded.browse()
+        assert "Outside" not in loaded.browse("nested")
+
+        reindex(d)
+
+        assert outside_root.read_text() == outside_root_text
+        assert outside_nested.read_text() == "# Outside nested index\n"
+        assert Bundle.open(d).read("nested/note").links[0]["exists"] is True
+
     def test_preserves_root_index_metadata(self, tmp_path: Path):
         src = tmp_path / "src"
         dst = tmp_path / "out"
@@ -2117,8 +2191,13 @@ class TestComputation:
             },
         )
 
-        result = Bundle.open(d).computation("computations/revenue")
-        read_result = Bundle.open(d).read("computations/revenue")
+        loaded = Bundle.open(d)
+        result = loaded.computation("computations/revenue")
+        read_result = loaded.read("computations/revenue")
+        notes = loaded.read("computations/revenue", section="Notes")
+
+        assert "SELECT" not in notes.body
+        assert notes.attestable is True
 
         assert result.concept_id == "computations/revenue"
         assert result.runtime == "bigquery"
@@ -2660,24 +2739,27 @@ class TestReadLinks:
             }
         ]
 
-    def test_root_fallback_does_not_apply_to_v03_bundles(self, tmp_path: Path):
-        d = tmp_path / "kb"
+    def test_root_fallback_changes_when_declared_version_changes(self, tmp_path: Path):
         _write(
-            d,
+            tmp_path,
             {
-                "index.md": '---\nokf_version: "0.3"\n---\n\n# Contents\n',
-                "a/b.md": "---\ntype: T\n---\n\n[x](tables/x.md)\n",
+                "index.md": '---\nokf_version: "0.2"\n---\n\n# Contents\n',
+                "a/b.md": "---\ntype: T\nresource: tables/x.md\n---\n",
                 "tables/x.md": "---\ntype: T\n---\n\nBody.\n",
             },
         )
-        bundle = Bundle.open(d)
+        loaded = Bundle.open(tmp_path)
+        assert loaded.read("a/b").links[0]["exists"] is True
 
-        assert bundle.read("a/b").links == [
+        (tmp_path / "index.md").write_text('---\nokf_version: "0.3"\n---\n')
+        assert loaded.refresh()
+        assert loaded.read("a/b").links == [
             {
                 "target": "tables/x.md",
                 "id": "a/tables/x",
                 "exists": False,
-                "kind": "link",
+                "kind": "path_field",
+                "field": "resource",
             }
         ]
 
@@ -2827,7 +2909,7 @@ class TestReindexStaleIndexes:
         d = _sample(tmp_path)
         reindex(d)
         (d / "index.md").write_text(
-            '---\nokf_version: "0.3"\ntitle: Acme retail\n'
+            '---\nokf_version: "0.2"\ntitle: Acme retail\n'
             "description: Tables and metrics for Acme retail.\n"
             "license: CC-BY-4.0\n---\n\n# Contents\n"
         )
@@ -2839,7 +2921,7 @@ class TestReindexStaleIndexes:
 
         assert any("index.md" in w for w in result.warnings)
         text = (d / "index.md").read_text()
-        assert text.startswith('---\nokf_version: "0.3"\ntitle: Acme retail\n')
+        assert text.startswith('---\nokf_version: "0.2"\ntitle: Acme retail\n')
         assert "description: Tables and metrics for Acme retail." in text
         assert "license: CC-BY-4.0" in text
 

@@ -201,8 +201,8 @@ behind by removed concepts or directories, so a stale index never references a
 deleted concept — which is how a bundle stays navigable after concepts are
 added or removed directly (e.g. via `write_concept` or `convert_content`)
 rather than through a full `bundle()` run. The bundle-root `index.md` keeps
-its `okf_version` frontmatter across a reindex. Emptied files are reported in
-`result.warnings`.
+its existing frontmatter across a reindex, including the declared version or
+lack of one. Emptied files are reported in `result.warnings`.
 
 Implementation: `api.Bundle` (shared loader/conformance state), `api.reindex`.
 

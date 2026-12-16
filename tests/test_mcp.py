@@ -265,14 +265,17 @@ def test_mcp_search_exposes_lifecycle_and_current_filter(tmp_path: Path):
     assert [item["id"] for item in current.structured_content["result"]] == ["stable"]
 
 
-def test_mcp_read_reports_attested_computation_state(tmp_path: Path):
+@pytest.mark.parametrize("section", [None, "Notes"])
+def test_mcp_read_reports_attested_computation_state(
+    tmp_path: Path, section: str | None
+):
     bundle_dir = tmp_path / "bundle"
     concept = bundle_dir / "computations" / "query.md"
     concept.parent.mkdir(parents=True)
     concept.write_text(
         "---\ntype: Attested Computation\nruntime: sql\n"
         "attester: {resource: /check.py}\n---\n\n"
-        "# Computation\n\n```sql\nSELECT 1\n```\n",
+        "# Computation\n\n```sql\nSELECT 1\n```\n\n# Notes\n\nRead-only.\n",
         encoding="utf-8",
     )
     server = _create_server(bundle_dir)
@@ -280,7 +283,7 @@ def test_mcp_read_reports_attested_computation_state(tmp_path: Path):
     async def call_read():
         async with Client(server) as client:
             return await client.call_tool(
-                "read_concept", {"concept_id": "computations/query"}
+                "read_concept", {"concept_id": "computations/query", "section": section}
             )
 
     result = asyncio.run(call_read())
@@ -288,6 +291,8 @@ def test_mcp_read_reports_attested_computation_state(tmp_path: Path):
     assert result.is_error is False
     assert result.structured_content["trust"] == "unverified"
     assert result.structured_content["attestable"] is True
+    if section is not None:
+        assert result.structured_content["body"] == "# Notes\n\nRead-only.\n"
 
 
 def test_mcp_tools_see_files_written_after_start(tmp_path: Path):

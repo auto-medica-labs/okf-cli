@@ -36,20 +36,24 @@ def cmd_list(
         raise typer.Exit(code=1)
 
     if json_output:
-        console.print(
-            jsonlib.dumps(
+        try:
+            output = jsonlib.dumps(
                 entries,
                 ensure_ascii=False,
+                allow_nan=False,
                 indent=2,
                 default=lambda value: (
                     value.isoformat()
                     if isinstance(value, (date, datetime))
                     else str(value)
                 ),
-            ),
-            markup=False,
-            highlight=False,
-        )
+            )
+        except (TypeError, ValueError) as exc:
+            typer.echo(
+                f"Error: cannot serialize concept metadata as JSON: {exc}", err=True
+            )
+            raise typer.Exit(code=1) from exc
+        typer.echo(output)
         return
 
     table = Table(

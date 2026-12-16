@@ -50,7 +50,7 @@ Public functions and return types:
 
 `list_concepts`, `list_entries`, `show_concept` and `search` are thin wrappers that open a `Bundle` per call.
 
-Internal helpers (not public API): `_iter_links`, `_is_md_target`, `_declared_version`, `_load_okfignore`, `_is_ignored`, `_generate_indexes`, `_index_texts`, `_merge_input_frontmatter`, `_write_concept`, `_concept_file`, `_section_lines`, `_search_document`.
+Internal helpers (not public API): `_iter_links`, `_is_md_target`, `_load_okfignore`, `_is_ignored`, `_generate_indexes`, `_index_texts`, `_merge_input_frontmatter`, `_write_concept`, `_concept_file`, `_section_lines`, `_search_document`.
 
 ### `src/okf/core.py` — shared utilities
 
@@ -125,7 +125,7 @@ Each file imports from `okf.api` and calls the corresponding function, translati
 1. Rebuild `(concept_id, metadata)` pairs from the parsed frontmatter.
 1. Call `_generate_indexes(..., overwrite=True)` to rewrite every `index.md` from scratch.
 
-`_generate_indexes` keeps any existing index file unless `overwrite=True`; `reindex()` is the only caller that opts in. Rewriting from scratch is what makes `reindex()` safe to run after concepts or directories were deleted: indexes that no concept feeds anymore are **emptied** in place (root index keeps its `okf_version` block; subdirectory indexes become empty files), the emptied paths are named in `result.warnings`, and `files_written` counts them. Files are never deleted. `bundle()` uses the non-overwriting path against a fresh staging directory. The run is idempotent: a second `reindex()` against a clean bundle reports no emptied files.
+`_generate_indexes` keeps any existing index file unless `overwrite=True`; `reindex()` is the only caller that opts in. Rewriting the listings is what makes `reindex()` safe to run after concepts or directories were deleted: indexes that no concept feeds anymore are **emptied** in place (the root keeps any existing frontmatter; subdirectory indexes become empty files), the emptied paths are named in `result.warnings`, and `files_written` counts them. Reindexing never changes or adds a version declaration, and it ignores indexes that are symlinks outside the bundle. Files are never deleted. `bundle()` uses the non-overwriting path against a fresh staging directory. The run is idempotent: a second `reindex()` against a clean bundle reports no emptied files.
 
 ### `okf list` and `okf read` (via `api.list_details()` / `api.show_concept()`)
 

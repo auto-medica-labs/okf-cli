@@ -90,7 +90,7 @@ uv run pytest -q
 - Reserved filename differences between bundling and spec conformance.
 - Root `index.md` supports the optional bundle metadata keys plus extensions.
 - Root `index.md` bundle metadata, newer-version best-effort warnings, index
-  body structure warnings, and `log.md` date-heading checks.
+  body structure warnings, and errors for malformed `log.md` date headings.
 - The Appendix A worked example validates and reports the expected trust,
   freshness, and computation attestability signals.
 - Trust tiers use only verification events current relative to `generated.at`;

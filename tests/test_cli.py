@@ -47,7 +47,7 @@ def test_bundle_same_dir_shows_different(tmp_path: Path):
 def test_bundle_missing_input_shows_not_found(tmp_path: Path):
     result = runner.invoke(app, ["bundle", str(tmp_path / "nope")])
     assert result.exit_code == 1
-    assert "not found" in result.output
+    assert "not found" in " ".join(result.output.split())
 
 
 def test_bundle_empty_dir_shows_error(tmp_path: Path):
@@ -158,7 +158,7 @@ def test_validate_help_names_okf_v03():
     assert "OKF v0.3 bundle" in result.output
 
 
-def test_validate_reports_malformed_log_date_as_warning(tmp_path: Path):
+def test_validate_reports_malformed_log_date_as_error(tmp_path: Path):
     d = tmp_path / "bundle"
     d.mkdir()
     _write(d, {"concept.md": "---\ntype: ref\n---\n\nBody."})
@@ -166,8 +166,8 @@ def test_validate_reports_malformed_log_date_as_warning(tmp_path: Path):
 
     result = runner.invoke(app, ["validate", str(d)])
 
-    assert result.exit_code == 0
-    assert "Warning: log.md: log.md date heading" in result.output
+    assert result.exit_code == 1
+    assert "Error: log.md: log.md date heading" in result.output
 
 
 def test_validate_no_md_shows_error(tmp_path: Path):
@@ -351,6 +351,33 @@ def test_list_json_includes_full_and_computed_metadata(tmp_path: Path):
     assert entry["status"] == "stable"
     assert entry["fresh"] in {"fresh", "stale"}
     assert entry["frontmatter"]["tags"] == ["finance"]
+
+
+def test_list_json_does_not_wrap_stdout(tmp_path: Path):
+    description = "A long description with [literal markup]. " * 10 + "End."
+    _write(
+        tmp_path,
+        {"metric.md": f"---\ntype: Metric\ndescription: {description}\n---\n"},
+    )
+
+    result = runner.invoke(
+        app, ["list", str(tmp_path), "--json"], env={"COLUMNS": "60"}
+    )
+
+    assert result.exit_code == 0, result.output
+    entry = json.loads(result.stdout)[0]
+    assert entry["description"] == description
+    assert entry["frontmatter"]["description"] == description
+
+
+def test_list_json_fails_cleanly_on_nonfinite_yaml_number(tmp_path: Path):
+    _write(tmp_path, {"metric.md": "---\ntype: Metric\nx-value: .inf\n---\n"})
+
+    result = runner.invoke(app, ["list", str(tmp_path), "--json"])
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "cannot serialize concept metadata as JSON" in result.stderr
 
 
 def test_list_and_read_report_computation_attestability(tmp_path: Path):

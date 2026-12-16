@@ -100,18 +100,14 @@ def _construct_yaml12_bool(loader: _OKFLoader, node: yaml.Node) -> bool:
 
 
 def _construct_yaml12_int(loader: _OKFLoader, node: yaml.Node) -> int:
-    value = loader.construct_scalar(node).replace("_", "")
-    if _OKF_INT_RE.fullmatch(loader.construct_scalar(node)) is None:
+    value = loader.construct_scalar(node)
+    if _OKF_INT_RE.fullmatch(value) is None:
         _yaml_constructor_error(loader, node, f"invalid YAML 1.2 integer {value!r}")
-    sign = -1 if value.startswith("-") else 1
-    magnitude = value[1:] if value[:1] in {"+", "-"} else value
-    if magnitude.startswith("0b"):
-        return sign * int(magnitude[2:], 2)
-    if magnitude.startswith("0o"):
-        return sign * int(magnitude[2:], 8)
-    if magnitude.startswith("0x"):
-        return sign * int(magnitude[2:], 16)
-    return sign * int(magnitude, 10)
+    if value.startswith("0o"):
+        return int(value[2:], 8)
+    if value.startswith("0x"):
+        return int(value[2:], 16)
+    return int(value, 10)
 
 
 def _construct_yaml12_float(loader: _OKFLoader, node: yaml.Node) -> float:
@@ -122,19 +118,12 @@ def _construct_yaml12_float(loader: _OKFLoader, node: yaml.Node) -> float:
 
 
 _OKF_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
-_OKF_DECIMAL_DIGITS = r"[0-9](?:_?[0-9])*"
-_OKF_INT_RE = re.compile(
-    r"^(?:[-+]?0|[-+]?[1-9](?:_?[0-9])*|"
-    r"[-+]?0b[0-1](?:_?[0-1])*|"
-    r"[-+]?0o[0-7](?:_?[0-7])*|"
-    r"[-+]?0x[0-9a-fA-F](?:_?[0-9a-fA-F])*)$"
-)
+_OKF_INT_RE = re.compile(r"^(?:[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)$")
 _OKF_FLOAT_RE = re.compile(
-    rf"^(?:[-+]?(?:{_OKF_DECIMAL_DIGITS}\.(?:{_OKF_DECIMAL_DIGITS})?|"
-    rf"\.{_OKF_DECIMAL_DIGITS})(?:[eE][-+]?{_OKF_DECIMAL_DIGITS})?|"
-    rf"[-+]?{_OKF_DECIMAL_DIGITS}[eE][-+]?{_OKF_DECIMAL_DIGITS}|"
-    r"[-+]?\.(?:inf|Inf|INF)|[-+]?\.(?:nan|NaN|NAN))$"
+    r"^(?:[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?|"
+    r"[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$"
 )
+# The core schema resolves integers before floats when both patterns match.
 _OKFLoader.add_implicit_resolver(_YAML_BOOL_TAG, _OKF_BOOL_RE, list("tTfF"))
 _OKFLoader.add_implicit_resolver(_YAML_INT_TAG, _OKF_INT_RE, list("-+0123456789"))
 _OKFLoader.add_implicit_resolver(_YAML_FLOAT_TAG, _OKF_FLOAT_RE, list("-+0123456789."))
@@ -295,13 +284,15 @@ def _frontmatter_bounds(text: str) -> tuple[list[str], int] | None:
     return None
 
 
-def _body_without_frontmatter(text: str) -> str:
-    """Return the body after an exact frontmatter block, when present."""
+def split_frontmatter(text: str) -> tuple[str, str]:
+    """Return the delimited frontmatter (if any) and body, without parsing YAML."""
     bounds = _frontmatter_bounds(text)
     if bounds is None:
-        return text
+        return "", text
     lines, closing = bounds
-    return "".join(lines[closing + 1 :]).lstrip("\r\n")
+    frontmatter = "".join(lines[:closing]) + _delimiter_line(lines[closing])
+    body = "".join(lines[closing + 1 :]).lstrip("\r\n")
+    return frontmatter, body
 
 
 def _is_link_open(token: Any) -> bool:
@@ -347,35 +338,9 @@ def _index_entry_lines(text: str) -> set[int]:
     return entry_lines
 
 
-def _atx_headings(text: str) -> Iterator[str]:
-    """Yield ATX heading titles outside fenced code blocks."""
-    fence: tuple[str, int] | None = None
-    for line in text.splitlines():
-        opening = re.match(r"^[ ]{0,3}(`{3,}|~{3,})", line)
-        if opening is not None:
-            marker_run = opening.group(1)
-            marker = marker_run[0]
-            if fence is None:
-                fence = (marker, len(marker_run))
-            elif fence[0] == marker:
-                closing = re.fullmatch(
-                    rf"[ ]{{0,3}}{re.escape(marker)}{{{fence[1]},}}[ \t]*",
-                    line,
-                )
-                if closing is not None:
-                    fence = None
-            continue
-        if fence is not None:
-            continue
-        match = _ATX_HEADING_RE.match(line)
-        if match is not None:
-            title = re.sub(r"[ \t]+#+[ \t]*$", "", match.group(1)).strip()
-            yield title
-
-
 def _check_index_body(rel: str, text: str) -> list[str]:
     """Warnings for index body lines that are not headings or link entries."""
-    body = _body_without_frontmatter(text)
+    _, body = split_frontmatter(text)
     entry_lines = _index_entry_lines(body)
     warnings: list[str] = []
     for line_number, line in enumerate(body.splitlines(), 1):
@@ -393,9 +358,14 @@ def _check_index_body(rel: str, text: str) -> list[str]:
 
 
 def _check_log_headings(text: str) -> list[str]:
-    """Warn when date-like log headings are not valid ``YYYY-MM-DD`` dates."""
-    warnings: list[str] = []
-    for title in _atx_headings(_body_without_frontmatter(text)):
+    """Report date-like log headings that are not valid ``YYYY-MM-DD`` dates."""
+    errors: list[str] = []
+    _, body = split_frontmatter(text)
+    tokens = _COMMONMARK.parse(body)
+    for index, token in enumerate(tokens):
+        if token.type != "heading_open" or token.level != 0:
+            continue
+        title = tokens[index + 1].content.strip()
         if not _DATE_HEADING_CANDIDATE_RE.fullmatch(title):
             continue
         try:
@@ -405,8 +375,8 @@ def _check_log_headings(text: str) -> list[str]:
         except ValueError:
             valid = False
         if not valid:
-            warnings.append(f"log.md date heading '{title}' must use YYYY-MM-DD (§9)")
-    return warnings
+            errors.append(f"log.md date heading '{title}' must use YYYY-MM-DD (§9)")
+    return errors
 
 
 def parse_md_with_frontmatter(
@@ -543,11 +513,7 @@ def _normalized_ref(current_rel: str, value: str) -> str | None:
 
 def _escapes_root(resolved: str) -> bool:
     """Whether a normalized bundle-relative path leaves the bundle root."""
-    return (
-        posixpath.isabs(resolved)
-        or resolved in {"", ".", ".."}
-        or resolved.startswith("../")
-    )
+    return posixpath.isabs(resolved) or resolved == ".." or resolved.startswith("../")
 
 
 def resolve_uri_ref(current_rel: str, value: str) -> str | None:
@@ -560,10 +526,11 @@ def resolve_uri_ref(current_rel: str, value: str) -> str | None:
     are case-sensitive.
 
     Returns ``None`` for external values (URI scheme, protocol-relative,
-    fragment-only, empty), and for values that escape the bundle root.
+    fragment-only, empty), values that escape the bundle root, or references
+    to the bundle root directory itself (not a file target).
     """
     resolved = _normalized_ref(current_rel, value)
-    if resolved is None or _escapes_root(resolved):
+    if resolved is None or resolved == "." or _escapes_root(resolved):
         return None
     return resolved
 
@@ -983,7 +950,7 @@ def check_file(rel: str, text: str) -> FileCheck:
         if fm is not None or _starts_with_frontmatter(text):
             check.errors.append("log.md must not contain frontmatter (§9)")
         else:
-            check.warnings.extend(_check_log_headings(text))
+            check.errors.extend(_check_log_headings(text))
     elif fm is None:
         if _starts_with_frontmatter(text):
             check.errors.append("unparseable YAML frontmatter")
@@ -999,6 +966,15 @@ def check_file(rel: str, text: str) -> FileCheck:
                 check.warnings.extend(_check_attested_computation_frontmatter(fm))
 
     return check
+
+
+def resolve_bundle_path(path: Path, root_abs: Path) -> Path | None:
+    """Resolve a path within the already-resolved root, or return ``None``."""
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved if resolved.is_relative_to(root_abs) else None
 
 
 def iter_concept_candidates(root: Path) -> Iterator[Path]:
@@ -1017,11 +993,8 @@ def iter_concept_candidates(root: Path) -> Iterator[Path]:
             continue
         if any(part.startswith(".") for part in rel_parts):
             continue
-        try:
-            path.resolve().relative_to(root_abs)
-        except (OSError, ValueError):
-            continue
-        yield path
+        if resolve_bundle_path(path, root_abs) is not None:
+            yield path
 
 
 def check_conformance(dir_path: Path) -> tuple[list[str], list[str]]:
