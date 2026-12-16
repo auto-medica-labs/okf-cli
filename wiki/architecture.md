@@ -68,9 +68,9 @@ Internal helpers (not public API): `_iter_links`, `_is_md_target`, `_declared_ve
   keys preserved from input frontmatter.
 - `parse_md(text)` — extracts title/description/body; strict first, lenient fallback.
 - `parse_md_with_frontmatter(text, strict=False)` — parses exact YAML delimiters
-  with YAML 1.2 boolean handling and duplicate-key detection, then extracts
-  title/description/body; malformed frontmatter falls back (normal) or raises
-  (`strict`).
+  with YAML 1.2 core scalar handling, native timestamp parsing, and duplicate-key
+  detection, then extracts title/description/body; malformed frontmatter falls
+  back (normal) or raises (`strict`).
 - `parse_frontmatter(text)` — parses exact YAML frontmatter; duplicate keys
   raise a dedicated error.
 - `dump_frontmatter(data)` — renders a frontmatter mapping as a `---` block,

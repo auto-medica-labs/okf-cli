@@ -86,7 +86,7 @@ Source: `src/okf/core.py`.
 
 `parse_md_with_frontmatter(text, strict=False)` detects an exact `---` opening
 line and exact closing line before parsing YAML and extracting the body.
-Frontmatter uses YAML 1.2 boolean spellings, preserves native timestamps, and
+Frontmatter uses YAML 1.2 core scalar rules, preserves native timestamps, and
 reports duplicate keys distinctly. Normal mode falls back on malformed input;
 strict mode raises.
 

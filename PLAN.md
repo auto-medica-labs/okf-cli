@@ -153,10 +153,10 @@ Tests: new `tests/test_api.py` `TestComputation`; fixture bundle under `tests/` 
 ### P4 — Frontmatter precision, versioning, docs
 
 **Status: complete.** Frontmatter parsing now enforces exact delimiters, detects
-duplicate keys, and uses YAML 1.2 boolean spellings while retaining timestamp
-parsing. Newer declared versions are accepted with warnings; reserved index/log
-structure is checked. User-facing docs now anchor to the v0.3 spec. Full suite:
-332 passed; `ruff check` and `ruff format --check` clean.
+duplicate keys, and uses YAML 1.2 core scalar rules while retaining native
+timestamp parsing. Newer declared versions are accepted with warnings; reserved
+index/log structure is checked. The Appendix A worked example is covered by an
+end-to-end fixture. User-facing docs anchor to the v0.3 spec.
 
 - [x] Delimiter rules per §4: opening line must be exactly `---` (reject `----`/`---foo`); closing line exactly `---` (stop using `.strip()`), in `parse_frontmatter` and `parse_md_with_frontmatter`.
 - [x] Duplicate keys: detect and reject in `parse_frontmatter` (consumers MAY reject); add a dedicated error message.
@@ -178,7 +178,7 @@ Tests: `tests/test_core.py` parsing cases; `tests/test_cli.py` help/exit codes.
 ## 4. Test strategy
 
 - Add table-driven conformance cases in `tests/test_core.py`: concept vs non-concept, root index keys, dot-paths, symlinks, delimiters, duplicate keys.
-- Add an Appendix A-style fixture bundle used by `TestValidate`, `TestReindex`, `TestSearch`, `TestReadLinks`, and `TestComputation`.
+- Add an Appendix A-style fixture bundle; validate it and check its computed trust, freshness, and attestability signals.
 - Keep CLI tests focused on exit codes and formatting; keep logic tests in `test_core.py`/`test_api.py`.
 - Gate each phase with:
 
@@ -201,7 +201,7 @@ uvx ruff format --check .
 | Downgrading "missing frontmatter" from error to warning hides genuinely broken concepts | Warnings are printed by `validate`; `--strict` (or a new `--warnings-as-errors`) can promote them |
 | Relaxing root `index.md` lets typos through | Allow only the §8.1 keys plus extension keys; warn on unknown non-`x-` keys |
 | Percent-decoding changes existing link IDs | Decide once, document in the wiki; update tests and the `links` contract |
-| `safe_load` YAML 1.1 booleans corrupt `type`/`tags` | Add an explicit 1.2-core loader or quote-on-write; covered by P4 tests |
+| PyYAML defaults to YAML 1.1 scalar rules | Use an explicit YAML 1.2 core loader while retaining native timestamp parsing; cover booleans, integers, floats, and nulls |
 | `list` now shows more concepts (README etc.) | Only `type`-bearing `.md` become concepts; never list non-concepts |
 | Version fallback mis-resolves paths in v0.3 bundles | Apply the root fallback only when declared version is absent or ≤ 0.2 |
 

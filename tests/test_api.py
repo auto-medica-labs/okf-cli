@@ -1181,6 +1181,34 @@ class TestShowConcept:
 
 
 class TestValidate:
+    def test_appendix_a_worked_example_is_conformant_and_readable(self):
+        fixture = Path(__file__).parent / "fixtures" / "appendix_a_bundle"
+        report = validate(fixture)
+
+        assert report.errors == []
+
+        bundle = Bundle.open(fixture)
+        now = datetime(2026, 6, 20, tzinfo=UTC)
+        income = bundle.read("metrics/income-statement", now=now)
+        revenue = bundle.read("computations/revenue", now=now)
+        profit = bundle.read("computations/profit", now=now)
+
+        assert (income.trust, income.fresh, income.status) == (
+            "human-reviewed",
+            "fresh",
+            "stable",
+        )
+        assert (revenue.trust, revenue.fresh, revenue.attestable) == (
+            "human-reviewed",
+            "fresh",
+            True,
+        )
+        assert (profit.trust, profit.fresh, profit.attestable) == (
+            "machine-confirmed",
+            "stale",
+            True,
+        )
+
     def test_valid_bundle(self, tmp_path: Path):
         src = tmp_path / "src"
         dst = tmp_path / "out"

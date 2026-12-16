@@ -313,16 +313,34 @@ def test_parse_md_with_frontmatter_duplicate_key_is_rejected_in_strict_mode():
         parse_md_with_frontmatter(text, strict=True)
 
 
-def test_parse_frontmatter_uses_yaml_12_core_boolean_values():
+def test_parse_frontmatter_uses_yaml_12_core_scalars_and_keeps_timestamps():
     text = (
-        "---\nvalues: [yes, no, on, off, true, false]\n"
-        "generated_at: 2026-06-30T14:00:00Z\n---\n"
+        "---\n"
+        "values: [yes, no, on, off, true, false]\n"
+        "leading_zero: 012\n"
+        "binary: 0b11\n"
+        "octal: 0o12\n"
+        "hex: 0x10\n"
+        "decimal: +12\n"
+        "exponent: 1e3\n"
+        "sexagesimal: 1:20\n"
+        "empty: null\n"
+        "generated_at: 2026-06-30T14:00:00Z\n"
+        "---\n"
     )
 
     frontmatter = parse_frontmatter(text)
 
     assert frontmatter == {
         "values": ["yes", "no", "on", "off", True, False],
+        "leading_zero": "012",
+        "binary": 3,
+        "octal": 10,
+        "hex": 16,
+        "decimal": 12,
+        "exponent": 1000.0,
+        "sexagesimal": "1:20",
+        "empty": None,
         "generated_at": datetime(2026, 6, 30, 14, tzinfo=UTC),
     }
 

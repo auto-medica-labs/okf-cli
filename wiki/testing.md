@@ -23,8 +23,8 @@
   - `TestConvertContent` — raw markdown conversion via `api.convert_content()`, no `generated` block, input frontmatter preservation
 - Core unit tests: `tests/test_core.py`
   - parsing helpers (`parse_md`, `parse_md_with_frontmatter`, `parse_frontmatter`)
-  - exact delimiters, duplicate-key errors, YAML 1.2 booleans with timestamps,
-    reserved index/log warnings, and newer-version warnings
+  - exact delimiters, duplicate-key errors, YAML 1.2 core scalar resolution
+    with timestamps, reserved index/log warnings, and newer-version warnings
   - frontmatter generation (`build_frontmatter`)
   - conformance engine (`check_conformance`)
   - §6 resolution (`resolve_uri_ref`, `resolve_path_field`, `iter_path_fields`) and §12.1 version gating
@@ -90,6 +90,8 @@ uv run pytest -q
 - Root `index.md` supports the optional bundle metadata keys plus extensions.
 - Root `index.md` bundle metadata, newer-version best-effort warnings, index
   body structure warnings, and `log.md` date-heading checks.
+- The Appendix A worked example validates and reports the expected trust,
+  freshness, and computation attestability signals.
 - Trust tiers use only verification events current relative to `generated.at`;
   malformed freshness is never reported as fresh.
 - Attested Computation contracts warn rather than reject for malformed

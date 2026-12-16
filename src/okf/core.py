@@ -13,6 +13,7 @@ from urllib.parse import unquote
 import yaml
 from markdown_it import MarkdownIt
 from rich.console import Console
+from yaml.constructor import ConstructorError
 
 console = Console()
 err_console = Console(stderr=True)
@@ -27,6 +28,10 @@ SPEC_RESERVED = frozenset({"index.md", "log.md"})
 _ROOT_INDEX_STRING_KEYS = ("okf_version", "title", "description", "license")
 _VERSION_RE = re.compile(r"^\d+\.\d+$")
 _YAML_BOOL_TAG = "tag:yaml.org,2002:bool"
+_YAML_INT_TAG = "tag:yaml.org,2002:int"
+_YAML_FLOAT_TAG = "tag:yaml.org,2002:float"
+_YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
+_YAML_VALUE_TAG = "tag:yaml.org,2002:value"
 _ATX_HEADING_RE = re.compile(r"^[ ]{0,3}#{1,6}[ \t]+(.+?)\s*#*[ \t]*$")
 _DATE_HEADING_CANDIDATE_RE = re.compile(
     r"^\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}(?:[ \t].*)?$"
@@ -43,16 +48,25 @@ class DuplicateFrontmatterKeyError(ValueError):
 
 
 class _OKFLoader(yaml.SafeLoader):
-    """Safe YAML loader with YAML 1.2 booleans and duplicate-key checks.
+    """Safe YAML 1.2 core loader with timestamps and duplicate-key checks.
 
-    PyYAML's default safe loader uses YAML 1.1 boolean spellings, so bare
-    ``yes``, ``no``, ``on``, and ``off`` become booleans. OKF uses the YAML
-    1.2 core boolean spellings; its timestamp resolver stays enabled.
+    PyYAML's default safe loader uses several YAML 1.1 scalar rules. Replace
+    those implicit resolvers with YAML 1.2 core rules. Keep its timestamp
+    resolver because OKF also accepts YAML-native timestamps.
     """
 
     yaml_implicit_resolvers = {
         initial: [
-            (tag, resolver) for tag, resolver in resolvers if tag != _YAML_BOOL_TAG
+            (tag, resolver)
+            for tag, resolver in resolvers
+            if tag
+            not in {
+                _YAML_BOOL_TAG,
+                _YAML_INT_TAG,
+                _YAML_FLOAT_TAG,
+                _YAML_MERGE_TAG,
+                _YAML_VALUE_TAG,
+            }
         ]
         for initial, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
     }
@@ -73,8 +87,57 @@ class _OKFLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
+def _yaml_constructor_error(loader: _OKFLoader, node: yaml.Node, message: str) -> None:
+    """Raise PyYAML's standard constructor error for an invalid explicit tag."""
+    raise ConstructorError(None, None, message, node.start_mark)
+
+
+def _construct_yaml12_bool(loader: _OKFLoader, node: yaml.Node) -> bool:
+    value = loader.construct_scalar(node)
+    if value not in {"true", "True", "TRUE", "false", "False", "FALSE"}:
+        _yaml_constructor_error(loader, node, f"invalid YAML 1.2 boolean {value!r}")
+    return value.casefold() == "true"
+
+
+def _construct_yaml12_int(loader: _OKFLoader, node: yaml.Node) -> int:
+    value = loader.construct_scalar(node).replace("_", "")
+    if _OKF_INT_RE.fullmatch(loader.construct_scalar(node)) is None:
+        _yaml_constructor_error(loader, node, f"invalid YAML 1.2 integer {value!r}")
+    sign = -1 if value.startswith("-") else 1
+    magnitude = value[1:] if value[:1] in {"+", "-"} else value
+    if magnitude.startswith("0b"):
+        return sign * int(magnitude[2:], 2)
+    if magnitude.startswith("0o"):
+        return sign * int(magnitude[2:], 8)
+    if magnitude.startswith("0x"):
+        return sign * int(magnitude[2:], 16)
+    return sign * int(magnitude, 10)
+
+
+def _construct_yaml12_float(loader: _OKFLoader, node: yaml.Node) -> float:
+    value = loader.construct_scalar(node)
+    if _OKF_FLOAT_RE.fullmatch(value) is None:
+        _yaml_constructor_error(loader, node, f"invalid YAML 1.2 float {value!r}")
+    return yaml.SafeLoader.construct_yaml_float(loader, node)
+
+
 _OKF_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
+_OKF_INT_RE = re.compile(
+    r"^(?:[-+]?0|[-+]?[1-9][0-9_]*|[-+]?0b[0-1_]+|"
+    r"[-+]?0o[0-7_]+|[-+]?0x[0-9a-fA-F_]+)$"
+)
+_OKF_FLOAT_RE = re.compile(
+    r"^(?:[-+]?(?:[0-9][0-9_]*)\.[0-9_]*(?:[eE][-+]?[0-9]+)?|"
+    r"[-+]?\.[0-9][0-9_]*(?:[eE][-+]?[0-9]+)?|"
+    r"[-+]?[0-9][0-9_]*[eE][-+]?[0-9]+|"
+    r"[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$"
+)
 _OKFLoader.add_implicit_resolver(_YAML_BOOL_TAG, _OKF_BOOL_RE, list("tTfF"))
+_OKFLoader.add_implicit_resolver(_YAML_INT_TAG, _OKF_INT_RE, list("-+0123456789"))
+_OKFLoader.add_implicit_resolver(_YAML_FLOAT_TAG, _OKF_FLOAT_RE, list("-+0123456789."))
+_OKFLoader.add_constructor(_YAML_BOOL_TAG, _construct_yaml12_bool)
+_OKFLoader.add_constructor(_YAML_INT_TAG, _construct_yaml12_int)
+_OKFLoader.add_constructor(_YAML_FLOAT_TAG, _construct_yaml12_float)
 
 
 def yaml_val(v: str) -> str:
