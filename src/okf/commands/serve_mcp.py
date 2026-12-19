@@ -56,13 +56,13 @@ def _create_server(
     read_only = {"readOnlyHint": True}
 
     @mcp.tool(annotations=read_only)
-    def list_concepts() -> list[dict[str, str]]:
-        """List every concept ID with its type, title, and description.
+    def list_concepts() -> list[dict[str, Any]]:
+        """List concepts with type, title, description, and §5 signals.
 
         Large bundles return a long list; prefer `search` or `browse`.
         """
         loaded.refresh()
-        return loaded.entries()
+        return loaded.details()
 
     @mcp.tool(annotations=read_only)
     def search(
@@ -70,13 +70,17 @@ def _create_server(
         type: str | None = None,
         filters: dict[str, str] | None = None,
         limit: int = 20,
-    ) -> list[dict[str, str]]:
+        current_only: bool = False,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Find concepts by words in the ID, title, description, tags or any
         other frontmatter value.
 
         Each word in `query` is matched case-insensitively as a substring of
         the ID and of every frontmatter string value (dates and numbers are
-        matched as their text; `generated` and `verified` are ignored).
+        matched as their text). Provenance metadata and lifecycle fields
+        `stale_after` and `superseded_by` are ignored; `status` remains
+        searchable.
         Concepts matching more words rank higher, then by field weight (ID
         and title > tags and description > other keys). `type` keeps only
         concepts of that type (case-insensitive). `filters` maps top-level
@@ -84,10 +88,20 @@ def _create_server(
         case-insensitively and all filters are ANDed; a list-valued key
         matches when it contains the value. Filter values must be strings.
         An empty `query` lists every concept passing the filters. `limit`
-        caps the number of results (default 20).
+        caps the number of results (default 20). `current_only` excludes
+        concepts whose status is not `stable` (including unknown statuses);
+        `status` filters to one lifecycle status. Results include `trust`,
+        `fresh`, `status`, and a resolved `superseded_by` path.
         """
         loaded.refresh()
-        return loaded.search(query, type_=type, filters=filters, limit=limit)
+        return loaded.search(
+            query,
+            type_=type,
+            filters=filters,
+            limit=limit,
+            current_only=current_only,
+            status=status,
+        )
 
     @mcp.tool(annotations=read_only)
     def browse(path: str = "") -> dict[str, Any]:
@@ -112,12 +126,15 @@ def _create_server(
         Set `section` to a heading (e.g. "Schema") to get only that section;
         heading matching is case-insensitive. Set `include_frontmatter` to true
         to include the concept's YAML frontmatter (false by default). `body`
-        holds the concept content. `links` lists the concepts
-        the returned body links to: `target` as written in the body, `id`
-        to pass to `read_concept`, and `exists` false when that concept is
-        not in the bundle. Only bundle-local links are reported; external
-        URLs, anchors and reserved files are omitted. With `section` set,
-        `links` covers only the returned section.
+        holds the concept content. `links` lists the bundle-local concept
+        edges: `target` as written, `id` to pass to `read_concept`, and
+        `exists` false when that concept is not in the bundle. `kind` is
+        "link" for a body link or "path_field" for a §6.2 path field, whose
+        name is in `field`; a path field may name a non-markdown asset, whose
+        resolved path is the `id`. Only bundle-local edges are reported;
+        external URLs, anchors and reserved files are omitted. With
+        `section` set, body links cover only the returned section; path
+        fields come from the whole frontmatter.
         """
         loaded.refresh()
         concept = loaded.read(concept_id, section=section)
@@ -125,9 +142,15 @@ def _create_server(
             "id": concept.id,
             "body": concept.body,
             "links": concept.links,
+            "trust": concept.trust,
+            "fresh": concept.fresh,
+            "status": concept.status,
+            "superseded_by": concept.superseded_by,
         }
         if include_frontmatter:
             result["frontmatter"] = _jsonable(concept.frontmatter)
+        if concept.attestable is not None:
+            result["attestable"] = concept.attestable
         return result
 
     return mcp
@@ -141,10 +164,17 @@ _TOOL_GUIDE = (
     "find concepts by words, IDs, tags or other frontmatter values; `browse` "
     'to walk the directory tree from the root (""); `read_concept` to read '
     "one concept, optionally only the section you need or its frontmatter "
-    "with `include_frontmatter=true` (false by default). Body links are "
-    "relative markdown paths; `read_concept` reports them with the concept "
-    "`id` to follow and an `exists` flag (false means the referenced concept "
-    "is not in this bundle). `list_concepts` returns the whole listing and "
+    "with `include_frontmatter=true` (false by default). Body links and "
+    "path fields (such as `resource` or `superseded_by`) are reported with "
+    "the concept `id` to follow and an `exists` flag (false means the "
+    "referenced concept is not in this bundle); `kind` says which. "
+    "List, search, and read results include computed trust, freshness, "
+    "lifecycle status, and the resolved replacement path when present. "
+    "Attested Computation concepts also report `attestable`; this only means "
+    "the runtime, attester, and computation are present, not that code ran. "
+    "An unverified concept is always labeled `unverified`; `current_only` "
+    "filters out every status except `stable`. "
+    "`list_concepts` returns the whole listing and "
     "is best kept for small bundles — prefer `search` or `browse`. "
     "Tools re-read the bundle on every call, so files changed on disk are "
     "picked up; a bundle can be regenerated while it is served."

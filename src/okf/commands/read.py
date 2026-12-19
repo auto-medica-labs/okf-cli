@@ -26,6 +26,16 @@ def cmd_read(
         err_console.print(f"Error: {e}", style="red")
         raise typer.Exit(code=1)
 
+    freshness = result.fresh or "no opinion"
+    signals = (
+        f"Trust: {result.trust} | Freshness: {freshness} | Status: {result.status}"
+    )
+    if result.superseded_by is not None:
+        signals += f" | Superseded by: {result.superseded_by}"
+    if result.attestable is not None:
+        signals += f" | Attestable: {'yes' if result.attestable else 'no'}"
+    console.print(signals, markup=False, highlight=False)
+
     raw = result.raw
     if not raw.endswith("\n"):
         raw += "\n"

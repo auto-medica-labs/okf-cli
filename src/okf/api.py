@@ -16,18 +16,31 @@ from typing import Any
 import yaml
 
 from okf.core import (
+    OKF_VERSION,
     RESERVED,
     SPEC_RESERVED,
+    allows_root_fallback,
     build_frontmatter,
     check_conformance,
     check_file,
     dump_frontmatter,
+    freshness,
+    is_current_status,
+    is_outside_bundle,
+    iter_concept_candidates,
+    iter_markdown_links,
+    iter_path_fields,
+    lifecycle,
     parse_frontmatter,
     parse_md_with_frontmatter,
+    parse_okf_version,
+    resolve_bundle_path,
+    resolve_path_field,
+    resolve_uri_ref,
+    split_frontmatter,
+    trust_tier,
+    yaml_val,
 )
-
-_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
-
 
 # ---------------------------------------------------------------------------
 # Package version for provenance
@@ -73,6 +86,26 @@ class ConceptContent:
     raw: str
     id: str = ""
     links: list[dict[str, Any]] = field(default_factory=list)
+    trust: str = "unverified"
+    fresh: str | None = None
+    status: str = "stable"
+    superseded_by: str | None = None
+    attestable: bool | None = None
+
+
+@dataclass
+class Computation:
+    """A located Attested Computation contract; never executed or attested."""
+
+    concept_id: str
+    runtime: str | None
+    parameters: list[dict[str, Any]]
+    text: str | None
+    path: str | None
+    executor: dict[str, Any] | None
+    attester: dict[str, Any] | None
+    attestable: bool
+    warnings: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -81,44 +114,13 @@ class ConceptContent:
 
 
 def _iter_links(text: str):
-    """Yield inline markdown link targets from body text."""
-    for m in _LINK_RE.finditer(text):
-        yield m.group(1).strip()
+    """Yield CommonMark inline and reference-style link targets."""
+    yield from iter_markdown_links(text)
 
 
-def _resolve_md_target(current_rel: Path, raw_target: str) -> str | None:
-    """Resolve local markdown link target to bundle-relative POSIX path."""
-    if not raw_target:
-        return None
-
-    target = raw_target.strip()
-    if target.startswith("<") and target.endswith(">"):
-        target = target[1:-1].strip()
-    if not target:
-        return None
-
-    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", target):
-        return None
-    if target.startswith("#"):
-        return None
-
-    target = target.split("#", 1)[0].split("?", 1)[0].strip()
-    if not target or target.endswith("/"):
-        return None
-    if not target.lower().endswith(".md"):
-        return None
-
-    if target.startswith("/"):
-        resolved = posixpath.normpath(target.lstrip("/"))
-    else:
-        resolved = posixpath.normpath(
-            posixpath.join(current_rel.parent.as_posix(), target)
-        )
-
-    if resolved in {"", "."}:
-        return None
-
-    return resolved
+def _is_md_target(resolved: str) -> bool:
+    """Whether a resolved path names a markdown concept candidate."""
+    return resolved.lower().endswith(".md")
 
 
 def _load_okfignore(src: Path) -> set[str]:
@@ -195,7 +197,9 @@ def _commit_staged_bundle(staged: Path, dst: Path) -> bool:
     return backup is not None
 
 
-def _index_texts(processed: list[tuple[Path, dict]]) -> dict[Path, str]:
+def _index_texts(
+    processed: list[tuple[Path, dict]], *, root_frontmatter: str = ""
+) -> dict[Path, str]:
     """Render the index.md text of every directory that should have one.
 
     Returns a mapping from bundle-relative directory to the index content.
@@ -222,11 +226,8 @@ def _index_texts(processed: list[tuple[Path, dict]]) -> dict[Path, str]:
     texts: dict[Path, str] = {}
     for dir_path in sorted(set(dir_files.keys()) | set(dir_subdirs.keys())):
         lines: list[str] = []
-        if dir_path == Path("."):
-            lines.append("---")
-            lines.append('okf_version: "0.2"')
-            lines.append("---")
-            lines.append("")
+        if dir_path == Path(".") and root_frontmatter:
+            lines.extend((root_frontmatter, ""))
 
         entries = dir_files.get(dir_path, [])
         subdirs = sorted(dir_subdirs.get(dir_path, set()))
@@ -253,13 +254,6 @@ def _index_texts(processed: list[tuple[Path, dict]]) -> dict[Path, str]:
     return texts
 
 
-def _empty_index_text(dir_path: Path) -> str:
-    """Minimal index content for a directory with nothing left to list."""
-    if dir_path == Path("."):
-        return '---\nokf_version: "0.2"\n---\n\n'
-    return ""
-
-
 def _generate_indexes(
     processed: list[tuple[Path, dict]], dst: Path, *, overwrite: bool = False
 ) -> tuple[int, list[Path]]:
@@ -271,29 +265,46 @@ def _generate_indexes(
     directory), only ``reindex`` does. Emptying a stale index also counts
     as writing a file. Existing index files are kept unless ``overwrite`` is
     true (``reindex`` passes it) — in which case generated indexes are
-    rewritten even where unchanged, and stale ones emptied.
+    rewritten even where unchanged, and stale ones emptied. An existing
+    bundle-root frontmatter is preserved (§8.1).
     """
-    texts = _index_texts(processed)
+    root_abs = dst.resolve()
+    root_index = resolve_bundle_path(dst / "index.md", root_abs)
+    if root_index is not None and root_index.is_file():
+        root_frontmatter, _ = split_frontmatter(root_index.read_text(encoding="utf-8"))
+    elif overwrite:
+        # Reindex only rebuilds listings; it must not upgrade unversioned bundles.
+        root_frontmatter = ""
+    else:
+        root_frontmatter = f"---\nokf_version: {yaml_val(OKF_VERSION)}\n---"
+
+    texts = _index_texts(processed, root_frontmatter=root_frontmatter)
     written = 0
     emptied: list[Path] = []
     for dir_path, text in texts.items():
-        index_path = dst / dir_path / "index.md"
-        if index_path.exists() and not overwrite:
+        index_path = resolve_bundle_path(dst / dir_path / "index.md", root_abs)
+        if index_path is None or (index_path.exists() and not overwrite):
             continue
         index_path.parent.mkdir(parents=True, exist_ok=True)
         index_path.write_text(text, encoding="utf-8")
         written += 1
 
     if overwrite:
-        for index_path in dst.rglob("index.md"):
-            rel_dir = index_path.relative_to(dst).parent
-            dir_path = Path(".") if rel_dir == Path(".") else rel_dir
+        for index_path in iter_concept_candidates(dst):
+            if index_path.name != "index.md":
+                continue
+            dir_path = index_path.relative_to(dst).parent
             if dir_path in texts:
                 continue
-            text = _empty_index_text(dir_path)
-            if index_path.read_text(encoding="utf-8") == text:
+            resolved = resolve_bundle_path(index_path, root_abs)
+            if resolved is None:
                 continue
-            index_path.write_text(text, encoding="utf-8")
+            text = ""
+            if dir_path == Path(".") and root_frontmatter:
+                text = f"{root_frontmatter}\n\n"
+            if resolved.read_text(encoding="utf-8") == text:
+                continue
+            resolved.write_text(text, encoding="utf-8")
             emptied.append(index_path)
             written += 1
 
@@ -487,9 +498,10 @@ def bundle(
         errors.append(str(e))
         return BundleResult(0, dst, warnings, errors)
 
-    # Collect .md files (skip .okfignore and reserved)
+    # Collect .md files (skip .okfignore, reserved names, dot-paths, and
+    # symlinks that escape the source root)
     md_files: list[Path] = []
-    for f in sorted(src.rglob("*.md")):
+    for f in iter_concept_candidates(src):
         rel = f.relative_to(src)
         rel_posix = rel.as_posix()
 
@@ -532,19 +544,22 @@ def bundle(
         parsed.append((rel, fm, title, description, body, f.stat().st_mtime))
 
         seen: set[str] = set()
+        rel_posix = rel.as_posix()
         for raw_target in _iter_links(body):
-            resolved = _resolve_md_target(rel, raw_target)
-            if resolved is None:
+            resolved = resolve_uri_ref(rel_posix, raw_target)
+            if resolved is not None and not _is_md_target(resolved):
                 continue
-            if resolved.startswith("../"):
+            if resolved is None:
+                if not is_outside_bundle(rel_posix, raw_target):
+                    continue
                 msg = f"{rel}: link '{raw_target}' points outside bundle"
-            elif resolved not in bundle_targets:
+            else:
+                if resolved in bundle_targets:
+                    continue
                 msg = (
                     f"{rel}: link '{raw_target}' target "
                     f"'{resolved}' not found in bundle"
                 )
-            else:
-                continue
             if msg not in seen:
                 seen.add(msg)
                 link_issues.append(msg)
@@ -656,8 +671,10 @@ def reindex(bundle_dir: str | Path) -> BundleResult:
     Rewrites every index.md the bundle needs (creating them where they are
     missing) and *empties* index files left behind by removed concepts or
     removed directories, so the listing never references a deleted concept.
-    Index files are never deleted; the bundle-root okf_version is kept.
-    Hand-written content in index.md files is discarded.
+    Index files are never deleted; a bundle-root index keeps its metadata
+    (``okf_version``, ``title``, ``description``, ``license``, extension
+    keys) per §8.1. Hand-written listing content in index.md files is
+    discarded. An unversioned bundle remains unversioned after reindexing.
 
     Args:
         bundle_dir: Path to an OKF bundle directory.
@@ -697,8 +714,18 @@ def reindex(bundle_dir: str | Path) -> BundleResult:
 
 # Field relevance for search; unlisted frontmatter keys weigh 1.
 _SEARCH_KEY_WEIGHTS = {"title": 3, "tags": 2, "description": 2}
-# Keys treated as provenance, not content; never matched by search.
-_PROVENANCE_KEYS = frozenset({"generated", "verified"})
+# Provenance and lifecycle metadata excluded from text search. ``status`` and
+# ``tags`` intentionally remain searchable.
+_PROVENANCE_KEYS = frozenset(
+    {
+        "generated",
+        "verified",
+        "sources",
+        "usage_window",
+        "stale_after",
+        "superseded_by",
+    }
+)
 _CONCEPT_ID_WEIGHT = 3
 _WHOLE_VALUE_BONUS = 5
 _ATX_PREFIX_RE = re.compile(r"^(#{1,6})[ \t]+(.*)$")
@@ -775,16 +802,6 @@ def _entry(concept_id: str, frontmatter: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def _split_frontmatter(raw: str) -> str:
-    """Return the markdown after the frontmatter block, or all of it."""
-    if raw.startswith("---"):
-        lines = raw.split("\n")
-        for i in range(1, len(lines)):
-            if lines[i].strip() == "---":
-                return "\n".join(lines[i + 1 :]).lstrip("\n")
-    return raw
-
-
 def _scan_headings(lines: list[str]) -> list[tuple[int, int, str]]:
     """(line index, level, text) of every ATX heading outside fenced code."""
     headings: list[tuple[int, int, str]] = []
@@ -821,6 +838,29 @@ def _section_lines(body: str, section: str) -> str | None:
                 end = candidate
                 break
         return "".join(lines[start:end]).rstrip("\n") + "\n"
+    return None
+
+
+def _first_fenced_block(section: str) -> str | None:
+    """Return the first fenced code block's contents, or ``None``."""
+    lines = section.splitlines()
+    for start, line in enumerate(lines):
+        opening = _FENCE_RE.match(line)
+        if opening is None:
+            continue
+        marker_run = opening.group(1)
+        marker = marker_run[0]
+        minimum_length = len(marker_run)
+        closing_re = re.compile(
+            rf"^[ ]{{0,3}}{re.escape(marker)}{{{minimum_length},}}[ \t]*$"
+        )
+        contents: list[str] = []
+        for candidate in lines[start + 1 :]:
+            if closing_re.fullmatch(candidate):
+                return "\n".join(contents)
+            contents.append(candidate)
+        # A fenced block that reaches EOF is still a Markdown code block.
+        return "\n".join(contents)
     return None
 
 
@@ -875,6 +915,7 @@ class Bundle:
     def __init__(self, root: Path) -> None:
         self.path = root
         self._records: dict[str, _ConceptRecord] = {}
+        self._root_fallback = True
 
     @classmethod
     def open(cls, bundle_dir: str | Path) -> Bundle:
@@ -901,7 +942,7 @@ class Bundle:
         found: dict[str, _ConceptRecord] = {}
         scan_errors: list[str] = []
         try:
-            candidates = list(self.path.rglob("*.md"))
+            candidates = list(iter_concept_candidates(self.path))
         except OSError as exc:
             raise ValueError(
                 f"not an OKF-conformant bundle:\nscan failed: {exc.strerror or exc}"
@@ -929,10 +970,18 @@ class Bundle:
         if errors:
             raise ValueError("not an OKF-conformant bundle:\n" + "\n".join(errors))
 
-        changed = set(found) != set(self._records) or any(
-            found[rel] is not self._records[rel] for rel in found
+        index = found.get("index.md")
+        version = (
+            parse_okf_version(index.frontmatter.get("okf_version")) if index else None
+        )
+        root_fallback = allows_root_fallback(version)
+        changed = (
+            set(found) != set(self._records)
+            or any(found[rel] is not self._records[rel] for rel in found)
+            or root_fallback != self._root_fallback
         )
         self._records = found
+        self._root_fallback = root_fallback
         return changed
 
     @staticmethod
@@ -958,20 +1007,18 @@ class Bundle:
                 search_fields=[],
             )
 
-        problems, fm = check_file(rel, text)
-        errors = [f"{rel}: {problem}" for problem in problems]
-        name_lower = Path(rel).name.lower()
-        concept_id: str | None = None
+        check = check_file(rel, text)
+        concept_id = rel[:-3] if check.is_concept else None
+        frontmatter = check.frontmatter if check.frontmatter is not None else {}
         fields: list[tuple[int, str]] = []
-        if name_lower not in SPEC_RESERVED and fm is not None:
-            concept_id = rel[:-3]
-            fields = _search_document(concept_id, fm)
+        if concept_id is not None:
+            fields = _search_document(concept_id, frontmatter)
         return _ConceptRecord(
             rel=rel,
             stamp=stamp,
-            errors=errors,
+            errors=[f"{rel}: {problem}" for problem in check.errors],
             concept_id=concept_id,
-            frontmatter=fm if fm is not None else {},
+            frontmatter=frontmatter,
             search_fields=fields,
         )
 
@@ -996,6 +1043,59 @@ class Bundle:
             for concept_id, record in self._concepts()
         ]
 
+    def _detail(
+        self,
+        concept_id: str,
+        record: _ConceptRecord,
+        now: datetime | None,
+    ) -> dict[str, Any]:
+        """One concept's listing entry plus its §5 metadata."""
+        fm = record.frontmatter
+        status, superseded = lifecycle(fm)
+        entry: dict[str, Any] = _entry(concept_id, fm)
+        entry.update(
+            {
+                "status": status,
+                "trust": trust_tier(fm, now),
+                "fresh": freshness(fm, now),
+                "superseded_by": (
+                    self._resolve_ref(record.rel, superseded, path_field=True)
+                    if superseded is not None
+                    else None
+                ),
+            }
+        )
+        if fm.get("type") == "Attested Computation":
+            entry["attestable"] = self.read(concept_id).attestable
+        return entry
+
+    def details(
+        self,
+        now: datetime | None = None,
+        *,
+        current_only: bool = False,
+        status: str | None = None,
+        include_frontmatter: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Sorted listing entries with trust, freshness, and lifecycle (§5).
+
+        Each entry has the ``entries()`` keys plus ``status``, ``trust``,
+        ``fresh`` (``None`` when ``stale_after`` is absent), and
+        ``superseded_by`` (a resolved bundle-relative path, or ``None``).
+        """
+        status_norm = status.casefold() if status is not None else None
+        output = []
+        for concept_id, record in self._concepts():
+            detail = self._detail(concept_id, record, now)
+            if current_only and not is_current_status(detail["status"]):
+                continue
+            if status_norm is not None and detail["status"].casefold() != status_norm:
+                continue
+            if include_frontmatter:
+                detail["frontmatter"] = record.frontmatter
+            output.append(detail)
+        return output
+
     def search(
         self,
         query: str = "",
@@ -1003,13 +1103,18 @@ class Bundle:
         type_: str | None = None,
         filters: dict[str, Any] | None = None,
         limit: int | None = 20,
-    ) -> list[dict[str, str]]:
+        current_only: bool = False,
+        status: str | None = None,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
         """Find concepts by words in the ID or any frontmatter value.
 
         Each word of ``query`` is matched case-insensitively as a substring
         of the ID, type, title, description, tags and every other
         frontmatter value (nested values included; dates and numbers are
-        matched as their text; ``generated`` and ``verified`` are skipped).
+        matched as their text; provenance metadata and the lifecycle fields
+        ``stale_after`` and ``superseded_by`` are skipped, while ``status``
+        remains searchable).
         Results rank by how many words they match, then by field weight
         (ID and title weigh more than tags and description, which weigh
         more than other keys); a field equal to the whole query earns a
@@ -1022,14 +1127,21 @@ class Bundle:
                 is case-insensitive; a list-valued key matches when it
                 contains the value.
             limit: Maximum results; ``None`` for all, negatives mean none.
+            current_only: Only concepts that count as current knowledge,
+                i.e. ``status: stable`` (the default when absent). Unknown
+                statuses are excluded.
+            status: Only concepts whose lifecycle status equals this,
+                case-insensitively. An absent status counts as ``stable``.
+            now: Instant for freshness; defaults to the current time.
 
         Returns:
-            Entries shaped like ``entries()``, best match first.
+            Entries shaped like ``details()``, best match first.
         """
         terms = query.casefold().split()
         whole = " ".join(terms)
         type_norm = type_.casefold() if type_ is not None else None
-        ranked: list[tuple[int, int, str, dict[str, str]]] = []
+        status_norm = status.casefold() if status is not None else None
+        ranked: list[tuple[int, int, str, dict[str, Any]]] = []
         for concept_id, record in self._concepts():
             fm = record.frontmatter
             if type_norm is not None:
@@ -1041,6 +1153,11 @@ class Bundle:
                 _filter_equal(fm.get(key), expected)
                 for key, expected in filters.items()
             ):
+                continue
+            concept_status = lifecycle(fm)[0]
+            if current_only and not is_current_status(concept_status):
+                continue
+            if status_norm is not None and concept_status.casefold() != status_norm:
                 continue
 
             matched = 0
@@ -1057,7 +1174,9 @@ class Bundle:
                 continue
             if terms and any(text == whole for _weight, text in record.search_fields):
                 score += _WHOLE_VALUE_BONUS
-            ranked.append((-matched, -score, concept_id, _entry(concept_id, fm)))
+            ranked.append(
+                (-matched, -score, concept_id, self._detail(concept_id, record, now))
+            )
 
         ranked.sort(key=lambda row: (row[0], row[1], row[2]))
         results = [row[3] for row in ranked]
@@ -1065,7 +1184,14 @@ class Bundle:
             return results
         return results[: max(limit, 0)]
 
-    def read(self, concept_id: str, *, section: str | None = None) -> ConceptContent:
+    def read(
+        self,
+        concept_id: str,
+        *,
+        section: str | None = None,
+        now: datetime | None = None,
+        _compute_attestability: bool = True,
+    ) -> ConceptContent:
         """Read one concept, or only one of its sections.
 
         With ``section``, ``body`` holds just that section: the heading line
@@ -1080,6 +1206,12 @@ class Bundle:
         concept at that path. Links to reserved files, outside the bundle,
         to external URLs or to anchors are omitted.
 
+        ``trust``, ``fresh``, ``status``, and ``superseded_by`` are the §5
+        signals, computed at read time. ``fresh`` is ``None`` when
+        ``stale_after`` is absent; ``superseded_by`` is a resolved
+        bundle-relative path or ``None``. Pass ``now`` to fix the instant
+        used for freshness.
+
         Raises:
             ValueError: Unsafe or reserved ID, or the section does not exist.
             FileNotFoundError: The concept does not exist.
@@ -1088,10 +1220,13 @@ class Bundle:
         if not path.is_file():
             raise FileNotFoundError(f"Concept '{concept_id}' not found")
         rel = posixpath.normpath(path.relative_to(self.path).as_posix())
+        record = self._records.get(rel)
+        if record is None or record.concept_id is None:
+            raise FileNotFoundError(f"Concept '{concept_id}' not found")
 
         raw = path.read_text(encoding="utf-8")
         fm = parse_frontmatter(raw) or {}
-        body = _split_frontmatter(raw)
+        _, body = split_frontmatter(raw)
         if section is not None:
             part = _section_lines(body, section)
             if part is None:
@@ -1104,38 +1239,259 @@ class Bundle:
                     f"Available sections: {available}"
                 )
             body = part
-        return ConceptContent(
+
+        status, superseded = lifecycle(fm)
+        content = ConceptContent(
             frontmatter=fm,
             body=body,
             raw=raw,
             id=rel[:-3],
-            links=self._concept_links(rel, body),
+            links=self._concept_links(rel, body, fm),
+            trust=trust_tier(fm, now),
+            fresh=freshness(fm, now),
+            status=status,
+            superseded_by=(
+                self._resolve_ref(rel, superseded, path_field=True)
+                if superseded is not None
+                else None
+            ),
+        )
+        if _compute_attestability and fm.get("type") == "Attested Computation":
+            try:
+                content.attestable = self._locate_computation(content).attestable
+            except ValueError:
+                # Keep read/list usable while refusing to access an
+                # out-of-root computation. The explicit computation API
+                # reports the refusal to callers that request its code.
+                content.attestable = False
+        return content
+
+    def computation(self, concept_id: str) -> Computation:
+        """Locate an Attested Computation's code without running it."""
+        return self._locate_computation(
+            self.read(concept_id, _compute_attestability=False)
         )
 
-    def _concept_links(self, rel: str, body: str) -> list[dict[str, Any]]:
-        """Bundle-local concept links in the body of the concept file ``rel``."""
+    def _locate_computation(self, concept: ConceptContent) -> Computation:
+        """Locate an Attested Computation's code without running it.
+
+        A non-empty ``computation`` path takes precedence over inline code.
+        Its resolved file must remain inside the bundle root; a path that
+        escapes via ``..`` or a symlink raises ``ValueError`` and is never
+        read. Otherwise, the first fenced block under the ``Computation``
+        section is returned.
+
+        Missing runtime, attester, parameters, or computation do not make
+        the bundle invalid. ``attestable`` is true only when a runtime,
+        attester resource, and located computation are all present.
+        """
+        fm = concept.frontmatter
+        if fm.get("type") != "Attested Computation":
+            raise ValueError(f"'{concept.id}' is not an Attested Computation")
+
+        runtime_value = fm.get("runtime")
+        runtime = (
+            runtime_value.strip()
+            if isinstance(runtime_value, str) and runtime_value.strip()
+            else None
+        )
+
+        raw_parameters = fm.get("parameters")
+        if isinstance(raw_parameters, dict):
+            parameter_values = [raw_parameters]
+        elif isinstance(raw_parameters, list):
+            parameter_values = raw_parameters
+        else:
+            parameter_values = []
+        parameters: list[dict[str, Any]] = []
+        for value in parameter_values:
+            if not isinstance(value, dict):
+                continue
+            if not all(
+                isinstance(value.get(key), str) and value[key].strip()
+                for key in ("name", "type")
+            ):
+                continue
+            parameter = dict(value)
+            required = parameter.get("required")
+            if required is None or required == "" or required == []:
+                parameter["required"] = False
+            elif not isinstance(required, bool):
+                # Preserve the producer's value; check_file reports the
+                # contract warning rather than rejecting the bundle.
+                pass
+            parameters.append(parameter)
+
+        executor_value = fm.get("executor")
+        executor = executor_value if isinstance(executor_value, dict) else None
+        attester_value = fm.get("attester")
+        attester = attester_value if isinstance(attester_value, dict) else None
+        has_attester = (
+            attester is not None
+            and isinstance(attester.get("resource"), str)
+            and bool(attester["resource"].strip())
+        )
+
+        text: str | None = None
+        path: str | None = None
+        warnings = check_file(f"{concept.id}.md", concept.raw).warnings
+        raw_computation = fm.get("computation")
+        path_present = (
+            raw_computation is not None
+            and raw_computation != ""
+            and raw_computation != []
+        )
+        if path_present:
+            if not isinstance(raw_computation, str) or not raw_computation.strip():
+                warnings.append(
+                    "computation must be a non-empty path string to locate a file"
+                )
+            else:
+                if is_outside_bundle(f"{concept.id}.md", raw_computation):
+                    raise ValueError(
+                        f"computation path '{raw_computation}' is outside the bundle"
+                    )
+                path = self._resolve_ref(
+                    f"{concept.id}.md", raw_computation, path_field=True
+                )
+                if path is not None and any(
+                    part.startswith(".") for part in PurePosixPath(path).parts
+                ):
+                    warnings.append(
+                        "computation path names a dot-path, which is ignored"
+                    )
+                    path = None
+                if path is None:
+                    warnings.append(
+                        "computation path does not resolve to a local bundle file"
+                    )
+                else:
+                    computation_file = self.path / path
+                    try:
+                        resolved_file = computation_file.resolve()
+                        resolved_file.relative_to(self.path.resolve())
+                    except ValueError:
+                        raise ValueError(
+                            f"computation path '{raw_computation}' "
+                            "is outside the bundle"
+                        ) from None
+                    except (OSError, RuntimeError) as exc:
+                        warnings.append(f"computation file cannot be resolved: {exc}")
+                    else:
+                        if not computation_file.is_file():
+                            warnings.append(f"computation file not found: {path}")
+                        else:
+                            try:
+                                text = computation_file.read_text(encoding="utf-8")
+                            except (OSError, UnicodeDecodeError) as exc:
+                                warnings.append(
+                                    f"computation file is unreadable: {exc}"
+                                )
+        else:
+            # A section read limits the returned body, not the computation locator.
+            _, full_body = split_frontmatter(concept.raw)
+            section = _section_lines(full_body, "Computation")
+            text = _first_fenced_block(section) if section is not None else None
+
+        if text is None:
+            warnings.append("computation was not found")
+        return Computation(
+            concept_id=concept.id,
+            runtime=runtime,
+            parameters=parameters,
+            text=text,
+            path=path,
+            executor=executor,
+            attester=attester,
+            attestable=runtime is not None and has_attester and text is not None,
+            warnings=warnings,
+        )
+
+    def _exists_in_bundle(self, resolved: str) -> bool:
+        """Whether a resolved bundle-relative path names a file in the bundle."""
+        if any(part.startswith(".") for part in PurePosixPath(resolved).parts):
+            return False
+        path = self.path / resolved
+        try:
+            path.resolve().relative_to(self.path.resolve())
+        except (OSError, ValueError):
+            return False
+        return _path_exists(path)
+
+    def _resolve_ref(self, rel: str, value: str, *, path_field: bool) -> str | None:
+        """Resolve one link or path field, applying §12.1 when allowed."""
+        resolve = resolve_path_field if path_field else resolve_uri_ref
+        resolved = resolve(rel, value)
+        if not path_field or not self._root_fallback:
+            return resolved
+        if value.strip().startswith("/"):
+            return resolved
+        if resolved is not None and self._exists_in_bundle(resolved):
+            return resolved
+        from_root = resolve("", value)
+        if from_root is not None and (
+            resolved is None or self._exists_in_bundle(from_root)
+        ):
+            return from_root
+        return resolved
+
+    def _concept_links(
+        self, rel: str, body: str, frontmatter: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Bundle-local edges in one concept (§6.4).
+
+        Body links keep ``{target, id, exists, kind}``. Each §6.2 path field
+        adds an edge with ``kind`` ``"path_field"`` and the source ``field``.
+        A markdown target gets a concept ``id`` and ``exists`` reports
+        whether the bundle has a concept there; another asset keeps its
+        resolved path as ``id`` and ``exists`` reports whether the file is
+        in the bundle. Values outside the bundle and reserved files are
+        omitted; a missing target is never an error.
+        """
         links: list[dict[str, Any]] = []
         seen: set[str] = set()
+
+        def add(target: str, resolved: str, kind: str, field: str | None) -> None:
+            name_lower = PurePosixPath(resolved).name.lower()
+            if name_lower in SPEC_RESERVED:
+                return
+            if _is_md_target(resolved):
+                record = self._records.get(resolved)
+                identifier = resolved[:-3]
+                exists = record is not None and record.concept_id is not None
+            else:
+                identifier = resolved
+                exists = self._exists_in_bundle(resolved)
+            edge: dict[str, Any] = {
+                "target": target,
+                "id": identifier,
+                "exists": exists,
+                "kind": kind,
+            }
+            if field is not None:
+                edge["field"] = field
+            links.append(edge)
+
         for target in _iter_links(body):
-            resolved = _resolve_md_target(Path(rel), target)
-            if resolved is None:
-                continue
-            if resolved == ".." or resolved.startswith("../"):
+            resolved = self._resolve_ref(rel, target, path_field=False)
+            if resolved is None or not _is_md_target(resolved):
                 continue
             if resolved in seen:
                 continue
             seen.add(resolved)
-            name_lower = PurePosixPath(resolved).name.lower()
-            if name_lower in SPEC_RESERVED:
+            add(target, resolved, "link", None)
+
+        seen_fields: set[tuple[str, str]] = set()
+        for field_name, value in iter_path_fields(frontmatter):
+            resolved = self._resolve_ref(rel, value, path_field=True)
+            if resolved is None:
                 continue
-            record = self._records.get(resolved)
-            links.append(
-                {
-                    "target": target,
-                    "id": resolved[:-3],
-                    "exists": record is not None and record.concept_id is not None,
-                }
-            )
+            key = (field_name, resolved)
+            if key in seen_fields:
+                continue
+            seen_fields.add(key)
+            add(value, resolved, "path_field", field_name)
+
         return links
 
     def _directory_rel(self, directory: str) -> str:
@@ -1209,8 +1565,8 @@ class Bundle:
                 raise FileNotFoundError(f"'{rel}' is a concept, not a directory")
             raise FileNotFoundError(f"Directory '{directory}' not found in the bundle")
 
-        index_file = target / "index.md"
-        if index_file.is_file():
+        index_file = resolve_bundle_path(target / "index.md", self.path.resolve())
+        if index_file is not None and index_file.is_file():
             return index_file.read_text(encoding="utf-8")
 
         processed = [
@@ -1265,6 +1621,30 @@ def list_entries(bundle_dir: str | Path) -> list[dict[str, str]]:
     return Bundle.open(bundle_dir).entries()
 
 
+def list_details(
+    bundle_dir: str | Path,
+    *,
+    now: datetime | None = None,
+    current_only: bool = False,
+    status: str | None = None,
+    include_frontmatter: bool = False,
+) -> list[dict[str, Any]]:
+    """List every concept with its trust, freshness, and lifecycle signals.
+
+    Returns the ``list_entries`` shape plus ``status``, ``trust``, ``fresh``,
+    and ``superseded_by``. See ``Bundle.details``.
+
+    Raises:
+        ValueError: If the directory is not a valid OKF bundle.
+    """
+    return Bundle.open(bundle_dir).details(
+        now=now,
+        current_only=current_only,
+        status=status,
+        include_frontmatter=include_frontmatter,
+    )
+
+
 def search(
     bundle_dir: str | Path,
     query: str = "",
@@ -1272,18 +1652,31 @@ def search(
     type_: str | None = None,
     filters: dict[str, Any] | None = None,
     limit: int | None = 20,
-) -> list[dict[str, str]]:
+    current_only: bool = False,
+    status: str | None = None,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
     """Search a bundle once. See ``Bundle.search`` for matching and ranking.
 
     For repeated searches, open a ``Bundle`` and call ``search`` on it.
     """
     return Bundle.open(bundle_dir).search(
-        query, type_=type_, filters=filters, limit=limit
+        query,
+        type_=type_,
+        filters=filters,
+        limit=limit,
+        current_only=current_only,
+        status=status,
+        now=now,
     )
 
 
 def show_concept(
-    bundle_dir: str | Path, concept_id: str, *, section: str | None = None
+    bundle_dir: str | Path,
+    concept_id: str,
+    *,
+    section: str | None = None,
+    now: datetime | None = None,
 ) -> ConceptContent:
     """Read a concept by its ID from an OKF bundle.
 
@@ -1291,16 +1684,23 @@ def show_concept(
         bundle_dir: Path to an OKF bundle directory.
         concept_id: Concept ID (e.g. ``tables/orders``).
         section: Optional heading; return only that section as ``body``.
+        now: Instant for freshness; defaults to the current time.
 
     Returns:
-        ConceptContent with parsed frontmatter, body, and raw text.
+        ConceptContent with parsed frontmatter, body, raw text, and the §5
+        trust, freshness, and lifecycle signals.
 
     Raises:
         ValueError: If bundle is not conformant, the ID is unsafe or
             reserved, or the section does not exist.
         FileNotFoundError: If concept file does not exist.
     """
-    return Bundle.open(bundle_dir).read(concept_id, section=section)
+    return Bundle.open(bundle_dir).read(concept_id, section=section, now=now)
+
+
+def computation(bundle_dir: str | Path, concept_id: str) -> Computation:
+    """Locate a computation without running it; see ``Bundle.computation``."""
+    return Bundle.open(bundle_dir).computation(concept_id)
 
 
 def _render_concept(frontmatter: dict[str, Any], body: str) -> str:
@@ -1308,11 +1708,12 @@ def _render_concept(frontmatter: dict[str, Any], body: str) -> str:
 
 
 def validate_concept(frontmatter: dict[str, Any], body: str) -> ValidateResult:
-    """Check one concept before it is written (OKF v0.2 §11 rules).
+    """Check one concept before it is written (OKF v0.3 §4, §11).
 
     The frontmatter is rendered to YAML and parsed back, so values that
     YAML cannot represent — or that break the frontmatter block — are
-    reported as errors too.
+    reported as errors too. Unlike bundle conformance, the writer contract
+    still requires a non-empty string ``type``.
 
     Returns:
         ValidateResult with ``total_files=1``.
@@ -1327,8 +1728,13 @@ def validate_concept(frontmatter: dict[str, Any], body: str) -> ValidateResult:
     except (yaml.YAMLError, ValueError, TypeError) as exc:
         return ValidateResult(1, [f"frontmatter cannot be written as YAML: {exc}"])
 
-    problems, parsed = check_file("concept.md", text)
-    if not problems and parsed != frontmatter:
+    check = check_file("concept.md", text)
+    problems = list(check.errors)
+    if not check.is_concept:
+        # Writer contract: a concept must always declare a non-empty type,
+        # even though a bundle may contain non-concept .md files (§3.2).
+        problems.append("frontmatter missing non-empty 'type' field")
+    if not problems and check.frontmatter != frontmatter:
         problems.append("frontmatter does not survive a YAML round trip")
     return ValidateResult(1, problems)
 
@@ -1389,20 +1795,21 @@ def write_concept(
 
 
 def validate(bundle_dir: str | Path) -> ValidateResult:
-    """Check whether a directory conforms to the OKF v0.2 specification (§11).
+    """Check whether a directory conforms to OKF v0.3 (§11).
 
     Args:
         bundle_dir: Path to check.
 
     Returns:
-        ValidateResult with file count, errors, and warnings.
+        ValidateResult with file count, errors, and warnings. Non-concept
+        ``.md`` files are warnings, not errors (§3.2, §11.1).
     """
     dir_path = Path(bundle_dir)
 
     if not dir_path.is_dir():
         raise NotADirectoryError(f"'{dir_path}' is not a directory")
 
-    md_files = sorted(dir_path.rglob("*.md"))
+    md_files = list(iter_concept_candidates(dir_path))
     if not md_files:
         return ValidateResult(total_files=0, errors=["No .md files found"], warnings=[])
 

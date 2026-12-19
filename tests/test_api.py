@@ -1,5 +1,6 @@
 """Tests for the okf Python API."""
 
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -15,6 +16,7 @@ from okf.api import (
     convert_content,
     convert_file,
     list_concepts,
+    list_details,
     list_entries,
     reindex,
     search,
@@ -122,6 +124,16 @@ class TestBundle:
         assert "by" in fm["generated"]
         assert "at" in fm["generated"]
 
+    def test_root_index_declares_okf_version(self, tmp_path: Path):
+        src = tmp_path / "src"
+        dst = tmp_path / "out"
+        src.mkdir()
+        _write(src, {"tables/a.md": "# A\n\n> Desc.\n"})
+
+        bundle(src, dst)
+
+        assert _read_frontmatter(dst / "index.md") == {"okf_version": "0.3"}
+
     def test_skip_reserved(self, tmp_path: Path):
         src = tmp_path / "src"
         dst = tmp_path / "out"
@@ -138,8 +150,11 @@ class TestBundle:
 
         result = bundle(src, dst)
 
-        assert result.files_written == 1
+        # index.md and log.md are reserved; README.md is an ordinary source
+        # file that the bundler converts, like any other plain markdown.
+        assert result.files_written == 2
         assert any("reserved" in w.lower() for w in result.warnings)
+        assert (dst / "README.md").exists()
 
     def test_skip_okfignore(self, tmp_path: Path):
         src = tmp_path / "src"
@@ -368,6 +383,27 @@ class TestBundle:
         assert result.files_written == 0
         assert any("strict link check failed" in e.lower() for e in result.errors)
 
+    def test_body_links_do_not_use_legacy_root_fallback(self, tmp_path: Path):
+        src = tmp_path / "src"
+        src.mkdir()
+        _write(
+            src,
+            {
+                "nested/a.md": "# A\n\n> Desc.\n\nSee [target](target.md).",
+                "target.md": "# Target\n\n> Desc.\n",
+            },
+        )
+
+        result = bundle(src, tmp_path / "out", strict=True)
+
+        assert result.files_written == 0
+        assert any(
+            "nested/a.md: link 'target.md' target 'nested/target.md' not found"
+            in warning
+            for warning in result.warnings
+        )
+        assert "strict link check failed" in result.errors
+
     def test_force_strict_failure_preserves_existing_output(self, tmp_path: Path):
         src = tmp_path / "src"
         dst = tmp_path / "out"
@@ -430,6 +466,22 @@ class TestBundle:
         assert result.files_written == 2
         assert result.errors == []
         assert not (dst / "AGENTS.md").exists()
+
+    def test_strict_allows_links_to_bundle_root_directory(self, tmp_path: Path):
+        src = tmp_path / "src"
+        _write(
+            src,
+            {
+                "root.md": "[Root](/) and [here](./).\n",
+                "nested/child.md": "[Parent](../).\n",
+            },
+        )
+
+        result = bundle(src, tmp_path / "out", strict=True)
+
+        assert result.errors == []
+        assert result.warnings == []
+        assert result.files_written == 2
 
     def test_agents_md(self, tmp_path: Path):
         src = tmp_path / "src"
@@ -924,6 +976,27 @@ class TestListConcepts:
         cids = list_concepts(d)
         assert "README" in cids
 
+    def test_agents_is_a_concept_when_it_declares_a_type(self, tmp_path: Path):
+        d = tmp_path / "bundle"
+        d.mkdir()
+        _write(d, {"AGENTS.md": "---\ntype: guide\n---\n\nNavigation guide."})
+
+        assert list_concepts(d) == ["AGENTS"]
+
+    def test_non_concept_markdown_is_not_listed(self, tmp_path: Path):
+        d = tmp_path / "bundle"
+        d.mkdir()
+        _write(
+            d,
+            {
+                "README.md": "# Just a readme.",
+                "CONTRIBUTING.md": "---\ntitle: Contributing\n---\n\nBody.",
+                "tables/a.md": "---\ntype: table\n---\n\nBody.",
+            },
+        )
+
+        assert list_concepts(d) == ["tables/a"]
+
     def test_empty_bundle(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
@@ -934,7 +1007,7 @@ class TestListConcepts:
     def test_not_conformant(self, tmp_path: Path):
         d = tmp_path / "raw"
         d.mkdir()
-        _write(d, {"plain.md": "# Title\n\n> Desc.\n\nBody."})
+        _write(d, {"plain.md": "---\ntype: [unclosed\n---\n\nBody."})
 
         with pytest.raises(ValueError, match="not an OKF-conformant"):
             list_concepts(d)
@@ -1043,7 +1116,7 @@ class TestListEntries:
     def test_not_conformant(self, tmp_path: Path):
         d = tmp_path / "raw"
         d.mkdir()
-        _write(d, {"plain.md": "# Title\n\n> Desc.\n\nBody."})
+        _write(d, {"plain.md": "---\ntype: [unclosed\n---\n\nBody."})
 
         with pytest.raises(ValueError, match="not an OKF-conformant"):
             list_entries(d)
@@ -1106,6 +1179,23 @@ class TestShowConcept:
         with pytest.raises(FileNotFoundError):
             show_concept(dst, "tables/nope")
 
+    def test_non_concepts_and_dotpaths_cannot_be_read(self, tmp_path: Path):
+        d = tmp_path / "bundle"
+        _write(
+            d,
+            {
+                "README.md": "Plain text, not a concept.\n",
+                ".private/secret.md": "Hidden from the bundle scan.\n",
+            },
+        )
+        loaded = Bundle.open(d)
+
+        assert loaded.ids() == []
+        with pytest.raises(FileNotFoundError):
+            loaded.read("README")
+        with pytest.raises(FileNotFoundError):
+            loaded.read(".private/secret")
+
     def test_reserved_rejected(self, tmp_path: Path):
         src = tmp_path / "src"
         dst = tmp_path / "out"
@@ -1133,7 +1223,7 @@ class TestShowConcept:
     def test_not_conformant(self, tmp_path: Path):
         d = tmp_path / "raw"
         d.mkdir()
-        _write(d, {"plain.md": "# Title\n\n> Desc.\n\nBody."})
+        _write(d, {"plain.md": "---\ntype: [unclosed\n---\n\nBody."})
 
         with pytest.raises(ValueError, match="not an OKF-conformant"):
             show_concept(d, "plain")
@@ -1145,6 +1235,34 @@ class TestShowConcept:
 
 
 class TestValidate:
+    def test_appendix_a_worked_example_is_conformant_and_readable(self):
+        fixture = Path(__file__).parent / "fixtures" / "appendix_a_bundle"
+        report = validate(fixture)
+
+        assert report.errors == []
+
+        bundle = Bundle.open(fixture)
+        now = datetime(2026, 6, 20, tzinfo=UTC)
+        income = bundle.read("metrics/income-statement", now=now)
+        revenue = bundle.read("computations/revenue", now=now)
+        profit = bundle.read("computations/profit", now=now)
+
+        assert (income.trust, income.fresh, income.status) == (
+            "human-reviewed",
+            "fresh",
+            "stable",
+        )
+        assert (revenue.trust, revenue.fresh, revenue.attestable) == (
+            "human-reviewed",
+            "fresh",
+            True,
+        )
+        assert (profit.trust, profit.fresh, profit.attestable) == (
+            "machine-confirmed",
+            "stale",
+            True,
+        )
+
     def test_valid_bundle(self, tmp_path: Path):
         src = tmp_path / "src"
         dst = tmp_path / "out"
@@ -1161,7 +1279,7 @@ class TestValidate:
     def test_non_conformant(self, tmp_path: Path):
         d = tmp_path / "raw"
         d.mkdir()
-        _write(d, {"plain.md": "# Title\n\n> Desc.\n\nBody."})
+        _write(d, {"plain.md": "---\ntype: [unclosed\n---\n\nBody."})
 
         result = validate(d)
 
@@ -1181,59 +1299,62 @@ class TestValidate:
         with pytest.raises(NotADirectoryError):
             validate(tmp_path / "nope")
 
-    def test_missing_frontmatter(self, tmp_path: Path):
+    def test_missing_frontmatter_is_a_warning(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"bad.md": "# Title\n\nNo frontmatter."})
 
         result = validate(d)
-        assert not result.ok
-        assert any("missing or unparseable" in e for e in result.errors)
+        assert result.ok
+        assert any("not a concept (no frontmatter)" in w for w in result.warnings)
 
-    def test_empty_type(self, tmp_path: Path):
+    def test_empty_type_is_a_warning(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"bad.md": '---\ntype: ""\n---\n\nBody.'})
 
         result = validate(d)
-        assert not result.ok
-        assert any("missing non-empty 'type'" in e for e in result.errors)
+        assert result.ok
+        assert any("not a concept (no non-empty `type`)" in w for w in result.warnings)
 
-    def test_whitespace_only_type(self, tmp_path: Path):
+    def test_whitespace_only_type_is_a_warning(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"bad.md": '---\ntype: "   "\n---\n\nBody.'})
 
         result = validate(d)
-        assert not result.ok
-        assert any("missing non-empty 'type'" in e for e in result.errors)
+        assert result.ok
+        assert any("not a concept (no non-empty `type`)" in w for w in result.warnings)
 
-    def test_non_string_type(self, tmp_path: Path):
+    def test_non_string_type_is_a_warning(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"bad.md": "---\ntype: true\n---\n\nBody."})
 
         result = validate(d)
-        assert not result.ok
-        assert any("missing non-empty 'type'" in e for e in result.errors)
+        assert result.ok
+        assert any("not a concept (no non-empty `type`)" in w for w in result.warnings)
 
-    def test_malformed_yaml(self, tmp_path: Path):
+    def test_malformed_yaml_is_an_error(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"bad.md": "---\ntype: [unclosed\n---\n\nBody."})
 
         result = validate(d)
         assert not result.ok
-        assert any("missing or unparseable" in e for e in result.errors)
+        assert any("unparseable YAML frontmatter" in e for e in result.errors)
 
-    def test_non_dict_frontmatter(self, tmp_path: Path):
+    @pytest.mark.parametrize("yaml_content", ["- item1\n- item2", "", "null", "~"])
+    def test_non_mapping_frontmatter_is_an_error(
+        self, tmp_path: Path, yaml_content: str
+    ):
         d = tmp_path / "bundle"
         d.mkdir()
-        _write(d, {"bad.md": "---\n- item1\n- item2\n---\n\nBody."})
+        _write(d, {"bad.md": f"---\n{yaml_content}\n---\n\nBody."})
 
         result = validate(d)
         assert not result.ok
-        assert any("missing or unparseable" in e for e in result.errors)
+        assert any("unparseable YAML frontmatter" in e for e in result.errors)
 
     def test_non_utf8_file(self, tmp_path: Path):
         d = tmp_path / "bundle"
@@ -1268,20 +1389,61 @@ class TestValidate:
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"tables/a.md": "---\ntype: ref\n---\n\nBody."})
-        (d / "index.md").write_text('---\nokf_version: "0.2"\n---\n\n# Contents')
+        (d / "index.md").write_text('---\nokf_version: "0.3"\n---\n\n# Contents')
 
         result = validate(d)
         assert result.ok
 
-    def test_root_index_md_extra_fields_fails(self, tmp_path: Path):
+    def test_newer_root_okf_version_warns_but_is_consumable(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"tables/a.md": "---\ntype: ref\n---\n\nBody."})
-        (d / "index.md").write_text('---\nokf_version: "0.2"\ntitle: Extra\n---')
+        (d / "index.md").write_text('---\nokf_version: "0.4"\n---\n\n# Contents')
+
+        result = validate(d)
+
+        assert result.ok
+        assert any("newer than supported 0.3" in warning for warning in result.warnings)
+        assert Bundle.open(d).ids() == ["tables/a"]
+
+    def test_oversized_root_index_version_component_does_not_crash(
+        self, tmp_path: Path
+    ):
+        d = tmp_path / "bundle"
+        d.mkdir()
+        _write(d, {"tables/a.md": "---\ntype: ref\n---\n\nBody."})
+        version = f"{'9' * 5000}.0"
+        (d / "index.md").write_text(f"---\nokf_version: '{version}'\n---\n\n# Contents")
+
+        result = validate(d)
+
+        assert result.ok
+        assert any("newer than supported 0.3" in warning for warning in result.warnings)
+
+    def test_root_index_md_bundle_metadata_ok(self, tmp_path: Path):
+        d = tmp_path / "bundle"
+        d.mkdir()
+        _write(d, {"tables/a.md": "---\ntype: ref\n---\n\nBody."})
+        (d / "index.md").write_text(
+            '---\nokf_version: "0.3"\ntitle: Acme retail\n'
+            "description: Tables and metrics for Acme retail.\n"
+            "license: CC-BY-4.0\n---\n\n# Contents"
+        )
+
+        result = validate(d)
+        assert result.ok
+
+    def test_root_index_md_invalid_metadata_shape_fails(self, tmp_path: Path):
+        d = tmp_path / "bundle"
+        d.mkdir()
+        _write(d, {"tables/a.md": "---\ntype: ref\n---\n\nBody."})
+        (d / "index.md").write_text(
+            '---\nokf_version: "0.3"\ntitle: [not, a, string]\n---'
+        )
 
         result = validate(d)
         assert not result.ok
-        assert any("may only contain" in e for e in result.errors)
+        assert any("'title' must be a string" in e for e in result.errors)
 
     def test_log_md_no_frontmatter_ok(self, tmp_path: Path):
         d = tmp_path / "bundle"
@@ -1310,16 +1472,16 @@ class TestValidate:
         result = validate(d)
         assert result.ok
 
-    def test_readme_missing_frontmatter_fails(self, tmp_path: Path):
+    def test_readme_missing_frontmatter_warns(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"README.md": "Just a readme."})
 
         result = validate(d)
-        assert not result.ok
-        assert any("missing or unparseable" in e for e in result.errors)
+        assert result.ok
+        assert any("not a concept (no frontmatter)" in w for w in result.warnings)
 
-    def test_agents_md_skipped(self, tmp_path: Path):
+    def test_agents_md_is_a_non_concept_warning(self, tmp_path: Path):
         d = tmp_path / "bundle"
         d.mkdir()
         _write(d, {"tables/a.md": "---\ntype: ref\n---\n\nBody."})
@@ -1327,6 +1489,7 @@ class TestValidate:
 
         result = validate(d)
         assert result.ok
+        assert any(w.startswith("AGENTS.md:") for w in result.warnings)
 
     def test_multiple_errors(self, tmp_path: Path):
         d = tmp_path / "bundle"
@@ -1335,14 +1498,16 @@ class TestValidate:
             d,
             {
                 "good.md": "---\ntype: ref\n---\n\nBody.",
-                "bad1.md": "No frontmatter.",
-                "bad2.md": "---\ntitle: X\n---\n\nBody.",
+                "unparseable.md": "---\ntype: [unclosed\n---\n\nBody.",
+                "no_type.md": "---\ntitle: X\n---\n\nBody.",
             },
         )
+        (d / "log.md").write_text("---\nversion: 1\n---\n\n## Log")
 
         result = validate(d)
         assert not result.ok
         assert len(result.errors) == 2
+        assert len(result.warnings) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1434,7 +1599,90 @@ class TestReindex:
 
         reindex(dst)
 
-        assert _read_frontmatter(dst / "index.md") == {"okf_version": "0.2"}
+        assert _read_frontmatter(dst / "index.md") == {"okf_version": "0.3"}
+
+    @pytest.mark.parametrize(
+        "root_block",
+        [
+            '---\nokf_version: "0.2"  # version of the authored files\n---\n',
+            "---\ntitle: Unversioned bundle\n---\n",
+            None,
+        ],
+    )
+    def test_preserves_legacy_path_resolution(self, tmp_path: Path, root_block):
+        _write(
+            tmp_path,
+            {
+                "nested/note.md": "---\ntype: T\nresource: target.md\n---\n",
+                "target.md": "---\ntype: T\n---\n",
+            },
+        )
+        index = tmp_path / "index.md"
+        if root_block is not None:
+            index.write_text(root_block + "\n# Contents\n")
+        before = Bundle.open(tmp_path).read("nested/note").links
+        assert before[0]["exists"] is True
+
+        reindex(tmp_path)
+
+        if root_block is None:
+            assert not index.read_text().startswith("---")
+        else:
+            assert index.read_text().startswith(root_block)
+        assert Bundle.open(tmp_path).read("nested/note").links == before
+
+    def test_ignores_outside_index_symlinks(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "nested/note.md": "---\ntype: T\nresource: target.md\n---\n",
+                "target.md": "---\ntype: T\n---\n",
+            },
+        )
+        outside_root = tmp_path / "outside.md"
+        outside_root_text = '---\nokf_version: "0.3"\n---\n\n# Outside root index\n'
+        outside_root.write_text(outside_root_text)
+        outside_nested = tmp_path / "other.md"
+        outside_nested.write_text("# Outside nested index\n")
+        (d / "index.md").symlink_to(outside_root)
+        (d / "nested/index.md").symlink_to(outside_nested)
+
+        loaded = Bundle.open(d)
+        assert loaded.read("nested/note").links[0]["exists"] is True
+        assert "Outside" not in loaded.browse()
+        assert "Outside" not in loaded.browse("nested")
+
+        reindex(d)
+
+        assert outside_root.read_text() == outside_root_text
+        assert outside_nested.read_text() == "# Outside nested index\n"
+        assert Bundle.open(d).read("nested/note").links[0]["exists"] is True
+
+    def test_preserves_root_index_metadata(self, tmp_path: Path):
+        src = tmp_path / "src"
+        dst = tmp_path / "out"
+        src.mkdir()
+        _write(src, {"tables/a.md": "# A\n\n> Desc.\n"})
+        bundle(src, dst)
+        (dst / "index.md").write_text(
+            '---\nokf_version: "0.3"\ntitle: Acme retail\n'
+            "description: Tables and metrics for Acme retail.\n"
+            "license: CC-BY-4.0\nx-acme-owner: team:data\n---\n\n# Stale\n"
+        )
+
+        reindex(dst)
+
+        fm = _read_frontmatter(dst / "index.md")
+        assert fm == {
+            "okf_version": "0.3",
+            "title": "Acme retail",
+            "description": "Tables and metrics for Acme retail.",
+            "license": "CC-BY-4.0",
+            "x-acme-owner": "team:data",
+        }
+        assert "[tables](tables/)" in (dst / "index.md").read_text()
+        assert "[A](a.md)" in (dst / "tables" / "index.md").read_text()
 
     def test_passes_validate(self, tmp_path: Path):
         src = tmp_path / "src"
@@ -1453,7 +1701,7 @@ class TestReindex:
     def test_rejects_non_conformant_bundle(self, tmp_path: Path):
         d = tmp_path / "raw"
         d.mkdir()
-        _write(d, {"plain.md": "# Title\n\n> Desc.\n\nBody."})
+        _write(d, {"plain.md": "---\ntype: [unclosed\n---\n\nBody."})
 
         with pytest.raises(ValueError, match="not an OKF-conformant"):
             reindex(d)
@@ -1755,7 +2003,8 @@ _SAMPLE_FILES = {
     "features/export/declaration-entry.md": (
         "---\ntype: Feature\ntitle: Export declaration entry\n"
         "description: Create an export declaration.\n"
-        "tags: [export, declaration]\nstale_after: 2026-12-31\n"
+        "tags: [export, declaration]\neffective: 2026-06-01\n"
+        "stale_after: 2026-12-31\n"
         "---\n\nBody.\n"
     ),
 }
@@ -1781,7 +2030,7 @@ class TestBundleOpen:
 
     def test_rejects_nonconformant(self, tmp_path: Path):
         d = _sample(tmp_path)
-        _write(d, {"broken.md": "no frontmatter\n"})
+        _write(d, {"broken.md": "---\ntype: [unclosed\n---\n\nBody.\n"})
 
         with pytest.raises(ValueError, match="not an OKF-conformant bundle"):
             Bundle.open(d)
@@ -1812,7 +2061,7 @@ class TestBundleOpen:
         d = _sample(tmp_path)
         bundle = Bundle.open(d)
         before = bundle.ids()
-        _write(d, {"broken.md": "no frontmatter\n"})
+        _write(d, {"broken.md": "---\ntype: [unclosed\n---\n\nBody.\n"})
 
         with pytest.raises(ValueError, match="broken.md"):
             bundle.refresh()
@@ -1831,6 +2080,259 @@ class TestBundleOpen:
 
         assert bundle.refresh() is True
         assert bundle.entries()[0]["title"] == "ImDecHeader"
+
+
+class TestTrustFreshnessLifecycle:
+    def test_read_exposes_trust_freshness_and_lifecycle(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        now = datetime(2026, 6, 30, tzinfo=UTC)
+        _write(
+            d,
+            {
+                "metrics/income.md": (
+                    "---\ntype: Metric\ntitle: Income\n"
+                    "generated: {by: agent:test, at: '2026-06-20T00:00:00Z'}\n"
+                    "verified: {by: 'human:alice', at: '2026-06-25T00:00:00Z'}\n"
+                    "stale_after: '2026-12-31T00:00:00Z'\n---\n\nBody.\n"
+                ),
+                "computations/profit.md": (
+                    "---\ntype: Attested Computation\ntitle: Profit\n"
+                    "generated: {by: agent:test, at: '2026-06-10'}\n"
+                    "verified: {by: 'process:nightly', at: '2026-06-12'}\n"
+                    "stale_after: '2026-06-15'\n---\n\nBody.\n"
+                ),
+                "metrics/retired.md": (
+                    "---\ntype: Metric\nstatus: deprecated\n"
+                    "superseded_by: /metrics/income.md\n---\n\nBody.\n"
+                ),
+                "metrics/unknown.md": (
+                    "---\ntype: Metric\nstatus: weird\n---\n\nBody.\n"
+                ),
+            },
+        )
+        bundle = Bundle.open(d)
+
+        income = bundle.read("metrics/income", now=now)
+        profit = bundle.read("computations/profit", now=now)
+        retired = bundle.read("metrics/retired", now=now)
+
+        assert (income.trust, income.fresh, income.status) == (
+            "human-reviewed",
+            "fresh",
+            "stable",
+        )
+        assert (profit.trust, profit.fresh) == ("machine-confirmed", "stale")
+        assert (retired.status, retired.superseded_by) == (
+            "deprecated",
+            "metrics/income.md",
+        )
+
+    def test_details_and_search_current_status_filters(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "stable.md": "---\ntype: Metric\n---\n\nBody.\n",
+                "deprecated.md": (
+                    "---\ntype: Metric\nstatus: deprecated\n---\n\nBody.\n"
+                ),
+                "unknown.md": "---\ntype: Metric\nstatus: weird\n---\n\nBody.\n",
+            },
+        )
+        bundle = Bundle.open(d)
+
+        assert [entry["id"] for entry in bundle.details()] == [
+            "deprecated",
+            "stable",
+            "unknown",
+        ]
+        assert [entry["id"] for entry in bundle.search(current_only=True)] == ["stable"]
+        assert [entry["id"] for entry in bundle.search(status="stable")] == ["stable"]
+        assert [entry["id"] for entry in list_details(d, include_frontmatter=True)] == [
+            "deprecated",
+            "stable",
+            "unknown",
+        ]
+        assert list_details(d, include_frontmatter=True)[1]["frontmatter"] == {
+            "type": "Metric"
+        }
+
+    def test_whitespace_status_is_not_current(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "spaced.md": ('---\ntype: Metric\nstatus: " stable "\n---\n\nBody.\n'),
+            },
+        )
+
+        bundle = Bundle.open(d)
+
+        assert bundle.details()[0]["status"] == " stable "
+        assert bundle.search(current_only=True) == []
+        assert bundle.search(status="stable") == []
+
+
+class TestComputation:
+    def test_locates_first_fenced_block_in_computation_section(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "computations/revenue.md": (
+                    "---\ntype: Attested Computation\nruntime: bigquery\n"
+                    "parameters: {name: year, type: integer}\n"
+                    "attester: {resource: /references/check.py}\n---\n"
+                    "\n### Computation\n\n"
+                    "```sql\nSELECT @year\n```\n\n"
+                    "```sql\nSELECT ignored\n```\n\n"
+                    "### Notes\n\nNot code.\n"
+                ),
+            },
+        )
+
+        loaded = Bundle.open(d)
+        result = loaded.computation("computations/revenue")
+        read_result = loaded.read("computations/revenue")
+        notes = loaded.read("computations/revenue", section="Notes")
+
+        assert "SELECT" not in notes.body
+        assert notes.attestable is True
+
+        assert result.concept_id == "computations/revenue"
+        assert result.runtime == "bigquery"
+        assert result.parameters == [
+            {"name": "year", "type": "integer", "required": False}
+        ]
+        assert result.text == "SELECT @year"
+        assert result.path is None
+        assert result.attestable is True
+        assert read_result.attestable is True
+
+    def test_computation_file_is_resolved_and_read_inside_bundle(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "computations/revenue.md": (
+                    "---\ntype: Attested Computation\nruntime: bigquery\n"
+                    "computation: /references/query.sql\n"
+                    "attester: {resource: /references/check.py}\n---\n"
+                    "\n# Computation\n\n```sql\nignored inline code\n```\n"
+                ),
+                "references/query.sql": "SELECT 123;\n",
+            },
+        )
+
+        result = Bundle.open(d).computation("computations/revenue")
+
+        assert result.path == "references/query.sql"
+        assert result.text == "SELECT 123;\n"
+        assert result.attestable is True
+
+    def test_missing_computation_file_does_not_fall_back_inline(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "computation.md": (
+                    "---\ntype: Attested Computation\nruntime: sql\n"
+                    "computation: /missing/query.sql\n"
+                    "attester: {resource: /check.py}\n---\n"
+                    "\n# Computation\n\n```sql\nSELECT 1\n```\n"
+                ),
+            },
+        )
+
+        result = Bundle.open(d).computation("computation")
+
+        assert result.path == "missing/query.sql"
+        assert result.text is None
+        assert result.attestable is False
+        assert any(
+            "computation file not found" in warning for warning in result.warnings
+        )
+
+    @pytest.mark.parametrize(
+        "frontmatter",
+        [
+            "runtime: sql\n",
+            "attester: {resource: /check.py}\n",
+        ],
+    )
+    def test_missing_runtime_or_attester_is_not_attestable(
+        self, tmp_path: Path, frontmatter: str
+    ):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "computation.md": (
+                    "---\ntype: Attested Computation\n"
+                    f"{frontmatter}"
+                    "---\n\n# Computation\n\n```sql\nSELECT 1\n```\n"
+                ),
+            },
+        )
+
+        result = Bundle.open(d).computation("computation")
+
+        assert result.text == "SELECT 1"
+        assert result.attestable is False
+
+    def test_invalid_parameters_warn_but_do_not_reject_bundle(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "computation.md": (
+                    "---\ntype: Attested Computation\nruntime: sql\n"
+                    "parameters:\n  - {type: string}\n  - {name: year}\n"
+                    "attester: {resource: /check.py}\n---\n"
+                    "\n# Computation\n\n```sql\nSELECT 1\n```\n"
+                ),
+            },
+        )
+
+        report = validate(d)
+        result = Bundle.open(d).computation("computation")
+
+        assert report.errors == []
+        assert any("parameters[0] requires" in w for w in report.warnings)
+        assert any("parameters[1] requires" in w for w in report.warnings)
+        assert result.parameters == []
+        assert result.attestable is True
+
+    @pytest.mark.parametrize(
+        "computation_path", ["../../outside.sql", "/references/escape.sql"]
+    )
+    def test_refuses_computation_outside_bundle(
+        self, tmp_path: Path, computation_path: str
+    ):
+        d = tmp_path / "kb"
+        outside = tmp_path / "outside.sql"
+        outside.write_text("SELECT private;\n", encoding="utf-8")
+        files = {
+            "computations/query.md": (
+                "---\ntype: Attested Computation\nruntime: sql\n"
+                f"computation: {computation_path}\n---\n\nBody.\n"
+            ),
+        }
+        _write(d, files)
+        if computation_path == "/references/escape.sql":
+            link = d / "references" / "escape.sql"
+            link.parent.mkdir(parents=True)
+            link.symlink_to(outside)
+
+        with pytest.raises(ValueError, match="outside the bundle"):
+            Bundle.open(d).computation("computations/query")
+
+    def test_rejects_non_attested_computation_concept(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(d, {"metric.md": "---\ntype: Metric\n---\n\nBody.\n"})
+
+        with pytest.raises(ValueError, match="not an Attested Computation"):
+            Bundle.open(d).computation("metric")
 
 
 class TestSearch:
@@ -1859,14 +2361,42 @@ class TestSearch:
     def test_matches_date_and_number_scalars(self, tmp_path: Path):
         bundle = Bundle.open(_sample(tmp_path))
 
-        assert [e["id"] for e in bundle.search("2026-12-31")] == [
+        assert [e["id"] for e in bundle.search("2026-06-01")] == [
             "features/export/declaration-entry"
         ]
+        # ``stale_after`` is provenance, not content.
+        assert bundle.search("2026-12-31") == []
 
     def test_ignores_generated_provenance(self, tmp_path: Path):
         bundle = Bundle.open(_sample(tmp_path))
 
         assert bundle.search("kb-gen") == []
+
+    def test_ignores_provenance_and_lifecycle_keys(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "a/x.md": (
+                    "---\ntype: T\ntitle: X\n"
+                    "sources:\n  - resource: https://example.com/secret-source\n"
+                    "usage_window: {from: '2026-01-01', to: '2026-02-01'}\n"
+                    "stale_after: '2026-12-31'\n"
+                    "superseded_by: /a/other.md\n"
+                    "status: deprecated\n"
+                    "tags: [visible-tag]\n"
+                    "---\n\nBody.\n"
+                ),
+            },
+        )
+        bundle = Bundle.open(d)
+
+        assert bundle.search("secret-source") == []
+        assert bundle.search("2026-01-01") == []
+        assert bundle.search("2026-12-31") == []
+        assert bundle.search("other") == []
+        assert [e["id"] for e in bundle.search("visible-tag")] == ["a/x"]
+        assert [e["id"] for e in bundle.search("deprecated")] == ["a/x"]
 
     def test_type_is_case_insensitive(self, tmp_path: Path):
         bundle = Bundle.open(_sample(tmp_path))
@@ -1969,9 +2499,9 @@ class TestReadLinks:
         # "gone.md" resolves to the same target as "/a/gone.md"; the second
         # occurrence is dropped.
         assert bundle.read("a/x").links == [
-            {"target": "y.md", "id": "a/y", "exists": True},
-            {"target": "../b/z.md", "id": "b/z", "exists": True},
-            {"target": "/a/gone.md", "id": "a/gone", "exists": False},
+            {"target": "y.md", "id": "a/y", "exists": True, "kind": "link"},
+            {"target": "../b/z.md", "id": "b/z", "exists": True, "kind": "link"},
+            {"target": "/a/gone.md", "id": "a/gone", "exists": False, "kind": "link"},
         ]
 
     def test_reserved_and_outside_targets_are_omitted(self, tmp_path: Path):
@@ -2001,7 +2531,236 @@ class TestReadLinks:
         bundle = Bundle.open(d)
 
         assert bundle.read("a/x", section="Rules").links == [
-            {"target": "z.md", "id": "a/z", "exists": True}
+            {"target": "z.md", "id": "a/z", "exists": True, "kind": "link"}
+        ]
+
+    def test_percent_encoded_link_resolves(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "a/x.md": "---\ntype: T\ntitle: X\n---\n\n[space](my%20concept.md)\n",
+                "a/my concept.md": "---\ntype: T\ntitle: Y\n---\n\nBody.\n",
+            },
+        )
+        bundle = Bundle.open(d)
+
+        assert bundle.read("a/x").links == [
+            {
+                "target": "my%20concept.md",
+                "id": "a/my concept",
+                "exists": True,
+                "kind": "link",
+            }
+        ]
+
+    def test_titled_and_reference_links_are_found_but_code_links_are_ignored(
+        self, tmp_path: Path
+    ):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "a/x.md": (
+                    "---\ntype: T\n---\n\n"
+                    '[title](y.md "Y") and [reference][target].\n\n'
+                    "[target]: z.md\n\n"
+                    "```md\n[code](missing.md)\n```\n"
+                ),
+                "a/y.md": "---\ntype: T\n---\n\nY.\n",
+                "a/z.md": "---\ntype: T\n---\n\nZ.\n",
+            },
+        )
+        bundle = Bundle.open(d)
+
+        assert bundle.read("a/x").links == [
+            {"target": "y.md", "id": "a/y", "exists": True, "kind": "link"},
+            {"target": "z.md", "id": "a/z", "exists": True, "kind": "link"},
+        ]
+
+    def test_path_fields_add_graph_edges(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "a/x.md": (
+                    "---\ntype: T\ntitle: X\n"
+                    "resource: /resources/table.md\n"
+                    "computation: ../computations/revenue.md\n"
+                    "executor:\n  resource: /references/run.md\n"
+                    "attester:\n  resource: /references/check.py\n"
+                    "superseded_by: /metrics/new.md\n"
+                    "sources:\n"
+                    "  - resource: https://example.com/source\n"
+                    "  - resource: /metrics/derived.md\n"
+                    "  - resource: all queries in project X\n"
+                    "---\n\nBody.\n"
+                ),
+                "resources/table.md": "---\ntype: T\n---\n",
+                "computations/revenue.md": "---\ntype: T\n---\n",
+                "references/run.md": "---\ntype: T\n---\n",
+                "references/check.py": "print('ok')\n",
+                "metrics/new.md": "---\ntype: T\n---\n",
+                "metrics/derived.md": "---\ntype: T\n---\n",
+            },
+        )
+        bundle = Bundle.open(d)
+        links = bundle.read("a/x").links
+
+        assert links == [
+            {
+                "target": "/resources/table.md",
+                "id": "resources/table",
+                "exists": True,
+                "kind": "path_field",
+                "field": "resource",
+            },
+            {
+                "target": "/metrics/derived.md",
+                "id": "metrics/derived",
+                "exists": True,
+                "kind": "path_field",
+                "field": "sources[].resource",
+            },
+            {
+                "target": "../computations/revenue.md",
+                "id": "computations/revenue",
+                "exists": True,
+                "kind": "path_field",
+                "field": "computation",
+            },
+            {
+                "target": "/references/run.md",
+                "id": "references/run",
+                "exists": True,
+                "kind": "path_field",
+                "field": "executor.resource",
+            },
+            {
+                "target": "/references/check.py",
+                "id": "references/check.py",
+                "exists": True,
+                "kind": "path_field",
+                "field": "attester.resource",
+            },
+            {
+                "target": "/metrics/new.md",
+                "id": "metrics/new",
+                "exists": True,
+                "kind": "path_field",
+                "field": "superseded_by",
+            },
+        ]
+
+    def test_path_field_asset_resolves_and_appears(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "a/x.md": "---\ntype: T\nresource: /references/x.sql\n---\n\nBody.\n",
+                "references/x.sql": "SELECT 1;\n",
+            },
+        )
+        bundle = Bundle.open(d)
+
+        assert bundle.read("a/x").links == [
+            {
+                "target": "/references/x.sql",
+                "id": "references/x.sql",
+                "exists": True,
+                "kind": "path_field",
+                "field": "resource",
+            }
+        ]
+
+    def test_missing_path_field_target_is_not_an_error(self, tmp_path: Path):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "a/x.md": "---\ntype: T\n"
+                "sources:\n  - resource: /missing/source.md\n---\n\nBody.\n",
+            },
+        )
+        bundle = Bundle.open(d)
+
+        assert bundle.read("a/x").links == [
+            {
+                "target": "/missing/source.md",
+                "id": "missing/source",
+                "exists": False,
+                "kind": "path_field",
+                "field": "sources[].resource",
+            }
+        ]
+
+    def test_root_fallback_applies_to_path_fields_without_a_declared_version(
+        self, tmp_path: Path
+    ):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "a/b.md": "---\ntype: T\nresource: tables/x.md\n---\n\nBody.\n",
+                "tables/x.md": "---\ntype: T\n---\n\nTarget.\n",
+            },
+        )
+        bundle = Bundle.open(d)
+
+        assert bundle.read("a/b").links == [
+            {
+                "target": "tables/x.md",
+                "id": "tables/x",
+                "exists": True,
+                "kind": "path_field",
+                "field": "resource",
+            }
+        ]
+
+    def test_root_fallback_does_not_apply_to_body_links_without_a_version(
+        self, tmp_path: Path
+    ):
+        d = tmp_path / "kb"
+        _write(
+            d,
+            {
+                "a/b.md": "---\ntype: T\n---\n\n[x](tables/x.md)\n",
+                "tables/x.md": "---\ntype: T\n---\n\nTarget.\n",
+            },
+        )
+        bundle = Bundle.open(d)
+
+        assert bundle.read("a/b").links == [
+            {
+                "target": "tables/x.md",
+                "id": "a/tables/x",
+                "exists": False,
+                "kind": "link",
+            }
+        ]
+
+    def test_root_fallback_changes_when_declared_version_changes(self, tmp_path: Path):
+        _write(
+            tmp_path,
+            {
+                "index.md": '---\nokf_version: "0.2"\n---\n\n# Contents\n',
+                "a/b.md": "---\ntype: T\nresource: tables/x.md\n---\n",
+                "tables/x.md": "---\ntype: T\n---\n\nBody.\n",
+            },
+        )
+        loaded = Bundle.open(tmp_path)
+        assert loaded.read("a/b").links[0]["exists"] is True
+
+        (tmp_path / "index.md").write_text('---\nokf_version: "0.3"\n---\n')
+        assert loaded.refresh()
+        assert loaded.read("a/b").links == [
+            {
+                "target": "tables/x.md",
+                "id": "a/tables/x",
+                "exists": False,
+                "kind": "path_field",
+                "field": "resource",
+            }
         ]
 
 
@@ -2087,8 +2846,8 @@ class TestValidateConcept:
         assert not result.ok
         assert "cannot be written as YAML" in result.errors[0]
 
-    def test_rejects_values_that_break_the_block(self):
-        assert not validate_concept({"type": "X", "note": "a\n---\nb"}, "").ok
+    def test_multiline_values_keep_indented_delimiter_text(self):
+        assert validate_concept({"type": "X", "note": "a\n---\nb"}, "").ok
 
 
 class TestWriteConcept:
@@ -2121,7 +2880,7 @@ class TestWriteConcept:
 
         assert list(tmp_path.iterdir()) == []
 
-    @pytest.mark.parametrize("bad_id", ["", "../escape", "index", "dir/log", "agents"])
+    @pytest.mark.parametrize("bad_id", ["", "../escape", "index", "dir/log"])
     def test_rejects_unsafe_or_reserved_ids(self, tmp_path: Path, bad_id: str):
         with pytest.raises(ValueError):
             write_concept(tmp_path, bad_id, {"type": "X"}, "")
@@ -2146,9 +2905,14 @@ class TestReindexStaleIndexes:
         assert "features/export/index.md" in result.warnings[0]
         assert (d / "features" / "export" / "index.md").read_text() == ""
 
-    def test_empties_stale_root_index_but_keeps_okf_version(self, tmp_path: Path):
+    def test_empties_stale_root_index_but_keeps_metadata(self, tmp_path: Path):
         d = _sample(tmp_path)
         reindex(d)
+        (d / "index.md").write_text(
+            '---\nokf_version: "0.2"\ntitle: Acme retail\n'
+            "description: Tables and metrics for Acme retail.\n"
+            "license: CC-BY-4.0\n---\n\n# Contents\n"
+        )
         for f in d.rglob("*.md"):
             if f.name != "index.md":
                 f.unlink()
@@ -2156,7 +2920,10 @@ class TestReindexStaleIndexes:
         result = reindex(d)
 
         assert any("index.md" in w for w in result.warnings)
-        assert (d / "index.md").read_text() == '---\nokf_version: "0.2"\n---\n\n'
+        text = (d / "index.md").read_text()
+        assert text.startswith('---\nokf_version: "0.2"\ntitle: Acme retail\n')
+        assert "description: Tables and metrics for Acme retail." in text
+        assert "license: CC-BY-4.0" in text
 
     def test_clean_reindex_reports_no_emptied_files(self, tmp_path: Path):
         d = _sample(tmp_path)

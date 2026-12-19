@@ -8,7 +8,7 @@ This repository models an **OKF knowledge bundle pipeline**:
 - canonical output domain: OKF concept documents with YAML frontmatter + directory `index.md` files;
 - reader domain: concept ID listing and retrieval from conformant bundles.
 
-Spec anchor: `SPEC/OKF_SPEC_V0_2.md`.
+Spec anchor: `SPEC/OKF_SPEC_V0_3.md`.
 
 ## Key entities
 
@@ -16,7 +16,8 @@ Spec anchor: `SPEC/OKF_SPEC_V0_2.md`.
 
 Markdown file with YAML frontmatter at top:
 
-- required for non-reserved files: `type` (non-empty string)
+- concept definition: `.md`, not reserved, and frontmatter has a non-empty
+  string `type`; files without it are skipped and only warn
 - optional but common: `title`, `description`, `generated`, plus arbitrary producer-defined keys
 
 The bundler can also start from plain markdown that already contains a YAML
@@ -41,16 +42,23 @@ Implementation: `api.list_concepts()`, `api.show_concept()` in `src/okf/api.py`.
 
 - `BundleResult` — `files_written`, `output_dir`, `warnings`, `errors`
 - `ValidateResult` — `total_files`, `errors`, `warnings`, `ok` (property)
-- `ConceptContent` — `frontmatter` (dict), `body`, `raw`, `id` (normalized), `links` (`{target, id, exists}` per bundle-local concept link in `body`)
+- `ConceptContent` — `frontmatter` (dict), `body`, `raw`, `id` (normalized),
+  `links` (bundle-local edges), and computed `trust`, `fresh`, `status`, and
+  `superseded_by` signals; Attested Computation concepts also expose
+  `attestable`
+- `Computation` — an Attested Computation contract with `runtime`, normalized
+  `parameters`, located `text`/`path`, `executor`, `attester`, `attestable`,
+  and non-blocking `warnings`; computation code is never executed
 
 ### Reserved filenames
 
-Two rule sets:
-
-- Bundling input skip set: `index.md`, `log.md`, `README.md` (`RESERVED`)
-- Spec reserved set: `index.md`, `log.md`, `agents.md` (`SPEC_RESERVED`)
-
-Why dual sets: raw input dirs often include README-like repo artifacts; spec-level bundle reading should only reserve spec names plus `agents.md` (generated at bundle root, never a concept).
+- Reserved at every level: `index.md`, `log.md` (`RESERVED` and
+  `SPEC_RESERVED`).
+- `README.md`, `AGENTS.md`, `CONTRIBUTING.md`, and `SKILL.md` are ordinary
+  files. They are non-concepts unless they declare a non-empty `type`.
+- A non-concept `.md` file produces a warning; it never makes the bundle
+  non-conformant. The bundler turns ordinary plain-markdown inputs into
+  concepts by adding a `type`, including a source `README.md` or `AGENTS.md`.
 
 Implementation: `src/okf/core.py` + command logic.
 
@@ -76,8 +84,11 @@ Source: `src/okf/core.py`.
 
 ## Frontmatter merging (bundle input)
 
-`parse_md_with_frontmatter(text, strict=False)` detects a leading `---`/`---`
-block and parses it as YAML before extracting the body via `parse_md()`.
+`parse_md_with_frontmatter(text, strict=False)` detects an exact `---` opening
+line and exact closing line before parsing YAML and extracting the body.
+Frontmatter uses YAML 1.2 core scalar rules, preserves native timestamps, and
+reports duplicate keys distinctly. Normal mode falls back on malformed input;
+strict mode raises.
 
 Conflict resolution when writing the output concept:
 
@@ -101,18 +112,51 @@ Malformed frontmatter:
 Source: `src/okf/core.py::parse_md_with_frontmatter`,
 `src/okf/api.py::_merge_input_frontmatter`.
 
-## Link checking (bundle-only)
+## Link and path-field resolution (§6)
 
-`bundle` scans markdown body links for local `.md` targets before writing output.
+`core.resolve_uri_ref(current_rel, value)` is the one resolver for a link
+target or a path field. It percent-decodes the value, treats a leading `/` as
+bundle-root-relative and anything else as file-relative, keeps comparisons
+case-sensitive, and returns `None` for values that escape the bundle root or
+are external (URI scheme, protocol-relative, fragment-only, empty).
+
+`core.resolve_path_field(current_rel, value)` adds the §6.2 rule: a value with
+whitespace is a scope descriptor (for example `all queries in project X`), not
+a path, and resolves to `None` without being an error.
+
+`core.iter_path_fields(frontmatter)` yields every §6.2 field: `resource`,
+`sources[].resource`, `computation`, `executor.resource`,
+`attester.resource`, and `superseded_by`. A bare mapping where a list is
+expected counts as a one-item list.
+
+`bundle` scans markdown body links for local `.md` targets before writing
+output:
 
 - `_iter_links(text)` extracts `[text](target)` via regex.
-- `_resolve_md_target(current_rel, raw_target)` resolves to a bundle-relative POSIX path.
-- Ignored: external URLs (`https:`, `mailto:`), fragment-only links (`#section`), directory links, non-`.md` targets.
+- `resolve_uri_ref` resolves targets; non-`.md` targets are ignored.
+- Ignored: external URLs, fragment-only links, directory links.
 - Default mode: warnings for missing targets or targets resolving outside bundle.
 - `--strict`: turns warnings into fatal exit and skips `AGENTS.md` generation.
+- A source with no declared version may resolve a relative path from the
+  bundle root when it misses from its own directory (§12.1).
 - Generated `index.md` files count as valid link targets.
 
-Source: `src/okf/api.py` (`_iter_links`, `_resolve_md_target`).
+Source: `src/okf/core.py` (`resolve_uri_ref`, `resolve_path_field`,
+`iter_path_fields`) and `src/okf/api.py` (`_iter_links`).
+
+## Bundle graph (§6.4)
+
+`Bundle.read()` returns both kinds of edge in `ConceptContent.links`:
+
+- a body link to a bundle concept, tagged `kind: "link"`;
+- a §6.2 path field that names a markdown concept, tagged
+  `kind: "path_field"` with the source key in `field`.
+
+Both carry the target as written, an `id`, and `exists` (false for a target
+that is not in the bundle; a broken edge is never an error). For a markdown
+target the `id` is the concept ID to follow; a path field may name another
+asset, whose resolved path is the `id` and whose `exists` reports whether the
+file is in the bundle. Reserved files and out-of-root values are omitted.
 
 ## `.okfignore` model (bundle-only)
 
@@ -157,8 +201,8 @@ behind by removed concepts or directories, so a stale index never references a
 deleted concept — which is how a bundle stays navigable after concepts are
 added or removed directly (e.g. via `write_concept` or `convert_content`)
 rather than through a full `bundle()` run. The bundle-root `index.md` keeps
-its `okf_version` frontmatter across a reindex. Emptied files are reported in
-`result.warnings`.
+its existing frontmatter across a reindex, including the declared version or
+lack of one. Emptied files are reported in `result.warnings`.
 
 Implementation: `api.Bundle` (shared loader/conformance state), `api.reindex`.
 
@@ -168,13 +212,41 @@ Source: `src/okf/api.py` (`_write_concept`, `_generate_indexes`, `bundle`, `rein
 
 `check_conformance` enforces bundle constraints:
 
-1. non-reserved markdown must have parseable YAML frontmatter;
-1. non-reserved markdown must include non-empty string `type`;
-1. `agents.md` is skipped entirely (no frontmatter/validation);
+1. each frontmatter block must parse as a YAML mapping (unparseable is an error);
+1. non-reserved markdown without frontmatter or without a non-empty string
+   `type` is not a concept: it warns and is skipped;
 1. `index.md` and `log.md` structure rules:
-   - non-root `index.md` must not have frontmatter;
-   - root `index.md` may have frontmatter only containing `okf_version`;
-   - `log.md` must not have frontmatter;
-1. markdown files must be UTF-8.
+   - non-root `index.md` must not have frontmatter (reported as an error and a
+     warning);
+   - root `index.md` may have `okf_version`, `title`, `description`, `license`,
+     and extension keys (invalid value shapes are errors; newer versions warn);
+   - index bodies warn on content other than headings/link entries;
+   - `log.md` must not have frontmatter; date-like headings must use
+     `YYYY-MM-DD`;
+1. markdown files must be UTF-8;
+1. dot-paths and symlinks that resolve outside the bundle root are ignored.
 
 Source: `src/okf/core.py`; behavior validated by `tests/test_api.py` (`TestValidate`) and `tests/test_cli.py`.
+
+## Trust and freshness (§5)
+
+`core.parse_timestamp()` accepts RFC 3339 date-times with offsets and
+date-only values (start of day UTC), including YAML-native timestamps.
+`core.trust_tier()` counts only current verification events, and
+`core.freshness()` returns `fresh`, `stale`, `malformed`, or `None` when there
+is no opinion. `core.lifecycle()` defaults missing/empty status to `stable`;
+unknown statuses remain visible and are not treated as stable.
+
+`Bundle.read()` and `Bundle.search()` compute these signals at call time.
+`Bundle.search(current_only=True)` includes only stable concepts. `okf list`
+shows status for all concepts by default; `--current` filters, and `--json`
+includes the full frontmatter and computed signals.
+
+## Attested computations (§10)
+
+`type: Attested Computation` activates non-blocking shape warnings for
+`runtime`, `parameters`, `executor`, and `attester`. `Bundle.computation(id)`
+prefers a local `computation` file path; otherwise it returns the first fenced
+block in the `Computation` section. It refuses paths outside the bundle and
+does not run code. `attestable` is true only when runtime, an attester
+resource, and computation text are present.

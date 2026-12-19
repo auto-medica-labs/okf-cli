@@ -1,6 +1,6 @@
 # okf-cli — Open Knowledge Format tooling
 
-Convert plain markdown directories into [OKF](https://github.com/GoogleCloudPlatform/knowledge-catalog/blob/main/okf/SPEC.md)-conformant knowledge bundles. `okf bundle` generates YAML frontmatter, concept types, provenance, and per-directory `index.md` files; `okf validate`, `okf list`, and `okf read` consume the resulting bundle.
+Convert plain Markdown directories into [OKF v0.3](SPEC/OKF_SPEC_V0_3.md) knowledge bundles. `okf bundle` generates YAML frontmatter, concept types, provenance, and per-directory `index.md` files; `okf validate`, `okf list`, and `okf read` consume the resulting bundle.
 
 ## Install
 
@@ -50,14 +50,14 @@ Run `okf <command> --help` for options such as `--default-type`, `--force`, `--s
 
 ## Commands
 
-| Command                               | Purpose                                      |
-| ------------------------------------- | -------------------------------------------- |
-| `okf bundle <input-dir> [output-dir]` | Convert markdown into an OKF bundle          |
-| `okf validate <directory>`            | Check OKF v0.2 §11 conformance               |
-| `okf list <directory>`                | List concepts (ID, type, title, description) |
-| `okf read <directory> <concept-id>`   | Print a concept by ID                        |
-| `okf reindex <directory>`             | Rebuild every `index.md` from the concepts   |
-| `okf serve-mcp <directory>`           | Serve a conformant bundle over MCP HTTP      |
+| Command                               | Purpose                                                        |
+| ------------------------------------- | -------------------------------------------------------------- |
+| `okf bundle <input-dir> [output-dir]` | Convert Markdown into an OKF v0.3 bundle                      |
+| `okf validate <directory>`            | Check OKF v0.3 §11 conformance                                 |
+| `okf list <directory> [--current]`    | List concepts and status; `--json` prints full metadata         |
+| `okf read <directory> <concept-id>`   | Print a concept with trust, freshness, lifecycle, and computation attestability |
+| `okf reindex <directory>`             | Rebuild every `index.md` from the concepts                     |
+| `okf serve-mcp <directory>`           | Serve a conformant bundle over MCP HTTP                       |
 
 ### MCP server
 
@@ -71,10 +71,10 @@ The server binds to `127.0.0.1:8000` by default and listens at `http://127.0.0.1
 
 | Tool                                                           | Purpose                                                                                                               |
 | -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `search(query, type, filters, limit)`                          | Find concepts by words in the ID, title, description, tags or any other frontmatter value                             |
+| `search(query, type, filters, limit, current_only, status)`    | Search concepts and return trust, freshness, and lifecycle signals                                                   |
 | `browse(path)`                                                 | List a directory's concepts and subdirectories with bundle-relative IDs and paths                                     |
-| `read_concept(concept_id, section, include_frontmatter=false)` | Read a concept or section; optionally include YAML frontmatter; `links` resolves body links to concept IDs (`exists`) |
-| `list_concepts()`                                              | List every concept (prefer `search`/`browse` for large bundles)                                                       |
+| `read_concept(concept_id, section, include_frontmatter=false)` | Read a concept or section with trust, freshness, lifecycle, and computation attestability                           |
+| `list_concepts()`                                              | List concepts with computed signals (prefer `search`/`browse` for large bundles)                                     |
 
 Every call re-reads files changed on disk since the previous call, so a bundle can be regenerated while it is served. The server instructions describe the tools and append the bundle's `AGENTS.md` when present. Add `--token <secret>` to require the matching `Authorization: Bearer <secret>` header on MCP requests; without it, requests are unauthenticated. For example:
 
@@ -107,7 +107,7 @@ Clients connect to `https://mcp.example.com/mcp` and send `Authorization: Bearer
 `src/okf/api.py` is usable directly as a library:
 
 ```python
-from okf.api import Bundle, bundle, reindex, validate, write_concept
+from okf.api import Bundle, bundle, computation, reindex, validate, write_concept
 
 result = bundle("example", "out", default_type="reference", force=True)
 assert validate("out").ok
@@ -124,9 +124,12 @@ reindex("out")  # also: `okf reindex out`; stale indexes are emptied, never dele
 kb = Bundle.open("out")
 kb.search("customer", type_="tables")
 kb.read("tables/customers", section="Schema").body
+
+# Locate (but never execute) an Attested Computation.
+computation("out", "computations/revenue").attestable
 ```
 
 ## Documentation
 
-- OKF v0.2 specification: [SPEC/OKF_SPEC_V0_2.md](SPEC/OKF_SPEC_V0_2.md)
+- Canonical OKF v0.3 specification: [SPEC/OKF_SPEC_V0_3.md](SPEC/OKF_SPEC_V0_3.md)
 - Development and contributor docs: [wiki/quickstart.md](wiki/quickstart.md) and [AGENTS.md](AGENTS.md)

@@ -21,7 +21,7 @@ def _write_bundle(bundle_dir: Path, *, conformant: bool = True) -> None:
         "---\ntype: tables\ntitle: Orders\ndescription: Order records.\n---\n\n"
         "Details about orders.\n"
         if conformant
-        else "Not an OKF concept.\n"
+        else "---\ntype: [unclosed\n---\n\nNot an OKF concept.\n"
     )
     concept.write_text(content, encoding="utf-8")
 
@@ -50,6 +50,10 @@ def test_mcp_tools_list_and_read_concepts(tmp_path: Path):
                 "type": "tables",
                 "title": "Orders",
                 "description": "Order records.",
+                "status": "stable",
+                "trust": "unverified",
+                "fresh": None,
+                "superseded_by": None,
             }
         ]
     }
@@ -58,6 +62,10 @@ def test_mcp_tools_list_and_read_concepts(tmp_path: Path):
         "id": "tables/orders",
         "body": "Details about orders.\n",
         "links": [],
+        "trust": "unverified",
+        "fresh": None,
+        "status": "stable",
+        "superseded_by": None,
     }
 
 
@@ -135,7 +143,8 @@ def test_serve_mcp_rejects_nonconformant_bundle(tmp_path: Path, monkeypatch):
 def _write_kb(bundle_dir: Path) -> None:
     files = {
         "tables/orders.md": "---\ntype: Table\ntitle: Orders\ndescription: "
-        "Order records.\ntags: [sales]\nstale_after: 2026-12-31\n---\n\n"
+        "Order records.\ntags: [sales]\nreviewed_on: 2026-06-01\n"
+        "stale_after: 2026-12-31\n---\n\n"
         "# Schema\n\n| order_id |\n\n# Notes\n\n"
         "Joined with [customers](customers.md) and [refunds](/tables/refunds.md).\n",
         "tables/customers.md": "---\ntype: Table\ntitle: Customers\n"
@@ -205,6 +214,7 @@ def test_mcp_search_browse_and_read_section(tmp_path: Path):
         "title": "Orders",
         "description": "Order records.",
         "tags": ["sales"],
+        "reviewed_on": "2026-06-01",
         "stale_after": "2026-12-31",
     }
 
@@ -216,11 +226,73 @@ def test_mcp_search_matches_dates(tmp_path: Path):
 
     async def call_tools():
         async with Client(server) as client:
-            return await client.call_tool("search", {"query": "2026-12-31"})
+            found = await client.call_tool("search", {"query": "2026-06-01"})
+            ignored = await client.call_tool("search", {"query": "2026-12-31"})
+            return found, ignored
 
-    result = asyncio.run(call_tools())
+    result, ignored = asyncio.run(call_tools())
 
     assert [e["id"] for e in result.structured_content["result"]] == ["tables/orders"]
+    assert ignored.structured_content["result"] == []
+
+
+def test_mcp_search_exposes_lifecycle_and_current_filter(tmp_path: Path):
+    bundle_dir = tmp_path / "bundle"
+    files = {
+        "stable.md": "---\ntype: Metric\n---\n\nBody.\n",
+        "deprecated.md": "---\ntype: Metric\nstatus: deprecated\n---\n\nBody.\n",
+        "unknown.md": "---\ntype: Metric\nstatus: weird\n---\n\nBody.\n",
+    }
+    for rel, content in files.items():
+        path = bundle_dir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    server = _create_server(bundle_dir)
+
+    async def call_tools():
+        async with Client(server) as client:
+            all_concepts = await client.call_tool("search")
+            current = await client.call_tool("search", {"current_only": True})
+        return all_concepts, current
+
+    all_concepts, current = asyncio.run(call_tools())
+
+    assert {item["status"] for item in all_concepts.structured_content["result"]} == {
+        "stable",
+        "deprecated",
+        "weird",
+    }
+    assert [item["id"] for item in current.structured_content["result"]] == ["stable"]
+
+
+@pytest.mark.parametrize("section", [None, "Notes"])
+def test_mcp_read_reports_attested_computation_state(
+    tmp_path: Path, section: str | None
+):
+    bundle_dir = tmp_path / "bundle"
+    concept = bundle_dir / "computations" / "query.md"
+    concept.parent.mkdir(parents=True)
+    concept.write_text(
+        "---\ntype: Attested Computation\nruntime: sql\n"
+        "attester: {resource: /check.py}\n---\n\n"
+        "# Computation\n\n```sql\nSELECT 1\n```\n\n# Notes\n\nRead-only.\n",
+        encoding="utf-8",
+    )
+    server = _create_server(bundle_dir)
+
+    async def call_read():
+        async with Client(server) as client:
+            return await client.call_tool(
+                "read_concept", {"concept_id": "computations/query", "section": section}
+            )
+
+    result = asyncio.run(call_read())
+
+    assert result.is_error is False
+    assert result.structured_content["trust"] == "unverified"
+    assert result.structured_content["attestable"] is True
+    if section is not None:
+        assert result.structured_content["body"] == "# Notes\n\nRead-only.\n"
 
 
 def test_mcp_tools_see_files_written_after_start(tmp_path: Path):
@@ -284,8 +356,18 @@ def test_mcp_read_concept_resolves_links_and_id(tmp_path: Path):
     assert all(t.annotations.read_only_hint for t in tools)
     assert concept.structured_content["id"] == "tables/orders"
     assert concept.structured_content["links"] == [
-        {"target": "customers.md", "id": "tables/customers", "exists": True},
-        {"target": "/tables/refunds.md", "id": "tables/refunds", "exists": False},
+        {
+            "target": "customers.md",
+            "id": "tables/customers",
+            "exists": True,
+            "kind": "link",
+        },
+        {
+            "target": "/tables/refunds.md",
+            "id": "tables/refunds",
+            "exists": False,
+            "kind": "link",
+        },
     ]
     assert root.structured_content == {
         "path": "",
@@ -299,7 +381,9 @@ def test_mcp_tools_fail_cleanly_on_nonconformant_change(tmp_path: Path):
     _write_kb(bundle_dir)
     server = _create_server(bundle_dir)
     # Break the bundle after the server started.
-    (bundle_dir / "tables" / "orders.md").write_text("no frontmatter\n")
+    (bundle_dir / "tables" / "orders.md").write_text(
+        "---\ntype: [unclosed\n---\n\nBroken.\n"
+    )
 
     async def call_tools():
         async with Client(server) as client:
